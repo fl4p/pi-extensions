@@ -102,26 +102,6 @@ pi install git:github.com/fl4p/pi-extensions
 
 Then restart pi (or `/reload`).
 
-### google-search
-
-Adds `google_search`, which queries Google through [Serper](https://serper.dev) and returns raw titles, links, and snippets without model synthesis. Each call accepts one query or up to four query variants, with a 30-second deadline per request.
-
-Set the API key through the environment:
-
-```bash
-export SERPER_API_KEY="..."
-```
-
-Or store it in `~/.pi/web-search.json` and restrict the file permissions:
-
-```json
-{ "serperApiKey": "..." }
-```
-
-```bash
-chmod 600 ~/.pi/web-search.json
-```
-
 ### claude-code
 
 Registers the official, unmodified Claude Code CLI as a Pi model provider.
@@ -201,31 +181,6 @@ pi install git:github.com/fl4p/pi-extensions
 Authenticate the official CLI first (`claude`), then restart Pi or run
 `/reload`. Select the provider through `/model`; no `claude_code` tool is
 registered.
-
-### block-web-search
-
-Removes `web_search` (the Gemini-synthesis provider) from the active tool set at `session_start`, forcing the agent to use `google_search` (raw Google blue links via Serper) + `ctx_fetch_and_index` / `fetch_content` for primary sources instead.
-
-Motivation: `web_search` returns an AI-synthesized answer that averages sources of different ages and quality into one confident paragraph — fine for conceptual questions, bad for any quantitative work where provenance and freshness matter (it gave stale supply figures and a 2×-inflated treasury number this session). `google_search` gives raw links with snippets; you judge and fetch primaries.
-
-Hard block at the tool layer — the tool is removed before the agent sees it, so it can't be called. Equivalent to the CLI alias `pi -xt web_search` but permanent for every session that loads the extension.
-
-#### Install
-
-Install both the replacement and blocker together:
-
-```bash
-ln -s /path/to/pi-extensions/extensions/google-search.ts ~/.pi/agent/extensions/google-search.ts
-ln -s /path/to/pi-extensions/extensions/block-web-search.ts ~/.pi/agent/extensions/block-web-search.ts
-```
-
-Or install the package, which loads both in the correct order:
-
-```bash
-pi install git:github.com/fl4p/pi-extensions
-```
-
-Then restart pi (or `/reload`).
 
 ### persistent-history
 
@@ -399,3 +354,7 @@ npm run typecheck
 ## License
 
 MIT
+
+## Archived
+
+`archive/` holds `google-search` and `block-web-search`, retired 2026-11-21: pi-web-access `web_search` now uses Serper directly (`~/.pi/web-search.json`: `provider: serper`), so neither the replacement tool nor the blocker is needed.

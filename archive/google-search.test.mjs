@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import googleSearchExtension, { hasGoogleRedirects, isGoogleRedirectUrl } from "../extensions/google-search.ts";
+import googleSearchExtension, { hasGoogleRedirects, isGoogleRedirectUrl } from "./google-search.ts";
 
 function createTool() {
 	let tool;

@@ -67,12 +67,6 @@ export const MERGE_GROUPS: readonly MergeGroup[] = [
 	},
 	{
 		members: [
-			"For web lookups, prefer google_search (raw Google results via Serper) as the default. Use web_search only when the user explicitly wants a synthesized answer or multi-source narrative.",
-		],
-		text: "Prefer google_search for web lookups; web_search only when the user wants a synthesized answer.",
-	},
-	{
-		members: [
 			"Use scratchpad_update for temporary plans, open questions, and todos within the current session.",
 			"Use memory_save instead for durable facts that should be recalled in future sessions.",
 			"Use memory_save only for durable facts that should help future conversations.",

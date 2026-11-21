@@ -14,8 +14,6 @@
       "./extensions/bash-background.ts",
       "./extensions/bash-duration.ts",
       "./extensions/claude-code.ts",
-      "./extensions/google-search.ts",
-      "./extensions/block-web-search.ts",
       "./extensions/persistent-history.ts",
       "./extensions/turn-timer.ts",
       "./extensions/skill-reread.ts",
