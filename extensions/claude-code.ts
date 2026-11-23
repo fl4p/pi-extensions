@@ -35,10 +35,10 @@ export const MAX_OUTPUT_BYTES = 1024 * 1024;
 const KILL_GRACE_MS = 2_000;
 
 const MODEL_ALIASES: Readonly<Record<string, string | undefined>> = {
-	default: undefined,
-	fable: "fable",
-	sonnet: "sonnet",
-	opus: "opus",
+	"claude-code-default": undefined,
+	"claude-code-fable": "fable",
+	"claude-code-sonnet": "sonnet",
+	"claude-code-opus": "opus",
 };
 
 const PROVIDER_SYSTEM_PROMPT = `You are the language model backing a Pi coding-agent session.
@@ -65,7 +65,7 @@ const THINKING_LEVELS = {
 
 export const CLAUDE_CODE_MODELS: readonly Model<typeof API_ID>[] = [
 	{
-		id: "default",
+		id: "claude-code-default",
 		name: "Claude Code (configured default)",
 		api: API_ID,
 		provider: PROVIDER_ID,
@@ -78,7 +78,7 @@ export const CLAUDE_CODE_MODELS: readonly Model<typeof API_ID>[] = [
 		maxTokens: 64_000,
 	},
 	{
-		id: "fable",
+		id: "claude-code-fable",
 		name: "Claude Code Fable",
 		api: API_ID,
 		provider: PROVIDER_ID,
@@ -91,7 +91,7 @@ export const CLAUDE_CODE_MODELS: readonly Model<typeof API_ID>[] = [
 		maxTokens: 64_000,
 	},
 	{
-		id: "sonnet",
+		id: "claude-code-sonnet",
 		name: "Claude Code Sonnet",
 		api: API_ID,
 		provider: PROVIDER_ID,
@@ -104,7 +104,7 @@ export const CLAUDE_CODE_MODELS: readonly Model<typeof API_ID>[] = [
 		maxTokens: 64_000,
 	},
 	{
-		id: "opus",
+		id: "claude-code-opus",
 		name: "Claude Code Opus",
 		api: API_ID,
 		provider: PROVIDER_ID,

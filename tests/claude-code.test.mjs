@@ -96,7 +96,7 @@ test("extension registers a native provider, not an LLM-callable tool", () => {
 	});
 	assert.equal(registered.id, PROVIDER_ID);
 	assert.equal(registered.name, "Claude Code CLI");
-	assert.deepEqual(registered.getModels().map(({ id }) => id), ["default", "fable", "sonnet", "opus"]);
+	assert.deepEqual(registered.getModels().map(({ id }) => id), ["claude-code-default", "claude-code-fable", "claude-code-sonnet", "claude-code-opus"]);
 	assert.equal(typeof handlers.get("session_start"), "function");
 });
 
@@ -111,7 +111,7 @@ test("model entries are selectable provider models", () => {
 });
 
 test("default argv disables Claude tools and side effects without --bare", () => {
-	const args = buildArgs({ modelId: "default", toolNames: ["read"] });
+	const args = buildArgs({ modelId: "claude-code-default", toolNames: ["read"] });
 	assert.equal(args[args.indexOf("--input-format") + 1], "stream-json");
 	assert.equal(args[args.indexOf("--output-format") + 1], "stream-json");
 	assert.ok(args.includes("--verbose"));
@@ -132,19 +132,21 @@ test("default argv disables Claude tools and side effects without --bare", () =>
 });
 
 test("explicit model aliases and Pi effort become fixed CLI flags", () => {
-	const fable = buildArgs({ modelId: "fable", reasoning: "high" });
+	const fable = buildArgs({ modelId: "claude-code-fable", reasoning: "high" });
 	assert.equal(fable[fable.indexOf("--model") + 1], "fable");
-	const sonnet = buildArgs({ modelId: "sonnet", reasoning: "minimal" });
+	const sonnet = buildArgs({ modelId: "claude-code-sonnet", reasoning: "minimal" });
 	assert.equal(sonnet[sonnet.indexOf("--model") + 1], "sonnet");
 	assert.equal(sonnet[sonnet.indexOf("--effort") + 1], "low");
-	const opus = buildArgs({ modelId: "opus", reasoning: "max" });
+	const opus = buildArgs({ modelId: "claude-code-opus", reasoning: "max" });
 	assert.equal(opus[opus.indexOf("--model") + 1], "opus");
 	assert.equal(opus[opus.indexOf("--effort") + 1], "max");
-	assert.throws(() => buildArgs({ modelId: "--bare" }), /Unknown Claude Code model/);
+	for (const ambiguous of ["default", "fable", "sonnet", "opus", "--bare"]) {
+		assert.throws(() => buildArgs({ modelId: ambiguous }), /Unknown Claude Code model/);
+	}
 });
 
 test("toolChoice none removes tool calls from the response schema", () => {
-	const args = buildArgs({ modelId: "default", toolNames: ["read"], toolChoice: "none" });
+	const args = buildArgs({ modelId: "claude-code-default", toolNames: ["read"], toolChoice: "none" });
 	const schema = JSON.parse(args[args.indexOf("--json-schema") + 1]);
 	assert.equal(schema.properties.content.items.anyOf.length, 1);
 });
@@ -288,7 +290,7 @@ test("hostile prompt content travels over stdin as data, never argv", async () =
 	const hostile = '--bare; rm -rf / $(whoami) `id`';
 	const { path } = recordingClaude(record, envelope({ content: [{ type: "text", text: "ok" }] }));
 	const outcome = await runClaudeCode({
-		modelId: "default",
+		modelId: "claude-code-default",
 		payload: { messages: [hostile] },
 		allowedToolNames: new Set(),
 		cwd: workdir,
@@ -314,7 +316,7 @@ test("provider emits the Pi text and tool-call event protocol", async () => {
 	] });
 	const { path } = recordingClaude(join(mkdtempSync(join(tmpdir(), "pi-claude-stream-")), "request.json"), response);
 	const provider = createClaudeCodeProvider({ executable: path, cwd: process.cwd() });
-	const model = provider.getModels().find(({ id }) => id === "sonnet");
+	const model = provider.getModels().find(({ id }) => id === "claude-code-sonnet");
 	let responseHook = 0;
 	const events = await eventsOf(provider.streamSimple(model, textContext, {
 		onResponse() {
@@ -327,7 +329,7 @@ test("provider emits the Pi text and tool-call event protocol", async () => {
 	const done = events.at(-1);
 	assert.equal(done.reason, "toolUse");
 	assert.equal(done.message.provider, PROVIDER_ID);
-	assert.equal(done.message.model, "sonnet");
+	assert.equal(done.message.model, "claude-code-sonnet");
 	assert.equal(done.message.content[1].name, "read");
 	assert.equal(done.message.responseId, response.session_id);
 	// The subprocess API does not expose the underlying HTTP response, so the
@@ -363,22 +365,22 @@ test("onPayload replacement is the exact request sent to the CLI", async () => {
 
 test("abort, timeout, and missing executable become bounded provider failures", async () => {
 	const { path } = fakeClaude("setInterval(() => {}, 1000);");
-	const aborted = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 30_000, signal: AbortSignal.abort(), executable: path });
+	const aborted = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 30_000, signal: AbortSignal.abort(), executable: path });
 	assert.equal(aborted.reason, "cancelled");
-	const timed = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 1_000, executable: path });
+	const timed = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 1_000, executable: path });
 	assert.equal(timed.reason, "timeout");
-	const missing = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: join(tmpdir(), "missing-claude", "claude") });
+	const missing = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: join(tmpdir(), "missing-claude", "claude") });
 	assert.equal(missing.reason, "spawn-failed");
 	assert.equal(missing.message.includes(tmpdir()), false);
 });
 
 test("nonzero exit and malformed output never echo captured data", async () => {
 	const failed = fakeClaude('process.stderr.write("SECRET diagnostic"); process.exit(2);');
-	const nonzero = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: failed.path });
+	const nonzero = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: failed.path });
 	assert.equal(nonzero.reason, "nonzero-exit");
 	assert.doesNotMatch(nonzero.message, /SECRET/);
 	const malformed = fakeClaude('process.stdout.write("SECRET not json");');
-	const bad = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: malformed.path });
+	const bad = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: malformed.path });
 	assert.equal(bad.reason, "malformed-json");
 	assert.doesNotMatch(bad.message, /SECRET/);
 });
@@ -390,18 +392,18 @@ test("nonzero Claude context errors are parsed and normalized for Pi compaction"
 		result: "Prompt is too long: SECRET token counts",
 	});
 	const { path } = fakeClaude(`process.stdout.write(${JSON.stringify(JSON.stringify(response))}); process.exit(1);`);
-	const outcome = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: path });
+	const outcome = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: path });
 	assert.equal(outcome.reason, "claude-error");
 	assert.match(outcome.message, /^context_length_exceeded:/);
 	assert.doesNotMatch(outcome.message, /SECRET/);
 });
 
 test("input and output size limits fail without retaining oversized data", async () => {
-	const noSpawn = await runClaudeCode({ modelId: "default", payload: { text: "x".repeat(MAX_INPUT_BYTES + 1) }, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: "/definitely/not/run" });
+	const noSpawn = await runClaudeCode({ modelId: "claude-code-default", payload: { text: "x".repeat(MAX_INPUT_BYTES + 1) }, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 10_000, executable: "/definitely/not/run" });
 	assert.equal(noSpawn.reason, "invalid-request");
 	assert.match(noSpawn.message, /^context_length_exceeded:/);
 	const { path } = fakeClaude(`process.stdout.write("x".repeat(${MAX_OUTPUT_BYTES} + 4096)); setInterval(() => {}, 1000);`);
-	const overflow = await runClaudeCode({ modelId: "default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 30_000, executable: path });
+	const overflow = await runClaudeCode({ modelId: "claude-code-default", payload: {}, allowedToolNames: new Set(), cwd: process.cwd(), timeoutMs: 30_000, executable: path });
 	assert.equal(overflow.reason, "output-overflow");
 });
 
