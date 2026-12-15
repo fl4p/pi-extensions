@@ -81,10 +81,10 @@ Then restart pi (or `/reload`).
 Overrides pi's built-in `bash` tool so timeout values require explicit units:
 
 ```json
-{ "command": "python -m unittest", "timeout": "180s" }
+{ "command": "python -m unittest", "timeout": "90s" }
 ```
 
-Accepted units are `ms`, `s`, `m`, and `h`. Bare numbers are rejected, preventing confusion between tools that interpret numeric timeouts as seconds or milliseconds. Foreground commands are capped at one hour; use `bash_background` for longer jobs.
+Accepted units are `ms`, `s`, `m`, and `h`. Bare numbers are rejected, preventing confusion between tools that interpret numeric timeouts as seconds or milliseconds. Foreground commands are capped at two minutes (the default when no timeout is given); a request for longer is rejected with a pointer to `bash_background`, and a command that hits the foreground timeout says the same. Use `bash_background` for longer jobs.
 
 #### Install
 
