@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -39,8 +41,8 @@ function createHarness(options = {}) {
 	const activeRunHeld = options.activeRunHeld ?? false;
 	const sendTimes = [];
 
-	const emit = async (name, event) => {
-		for (const handler of handlers.get(name) ?? []) await handler(event);
+	const emit = async (name, event, ctx) => {
+		for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 	};
 
 	const pi = {
@@ -755,4 +757,261 @@ test("an invalid silenceWarning is rejected without leaking a job or logfile", a
 	assert.equal(bad.details?.logpath, undefined);
 	const listed = await list.execute("list", {}, undefined, undefined, {});
 	assert.doesNotMatch(listed.content?.[0]?.text ?? "", /bad-duration/);
+});
+
+function sessionCtx(sessionId) {
+	return { cwd: process.cwd(), sessionManager: { getSessionId: () => sessionId } };
+}
+
+test("persisted bash_background job survives session_shutdown and re-attaches on resume", async () => {
+	const sessionId = `test-resume-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const ctx = sessionCtx(sessionId);
+	const h1 = createHarness();
+	await h1.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+	const bg1 = h1.tools.get("bash_background");
+	const dir = mkdtempSync(join(tmpdir(), "pi-bg-resume-"));
+	const gate = join(dir, "go");
+	const command = `while [ ! -f "${gate}" ]; do sleep 0.05; done; echo resumed-ok; exit 7`;
+
+	const armed = await bg1.execute(
+		"bg",
+		{ command, timeout: "30s", description: "survive-refresh" },
+		undefined,
+		undefined,
+		ctx,
+	);
+	try {
+		// Simulate Paseo refresh_agent_request: tear down process 1, start process 2 on same sessionId.
+		await h1.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		assert.equal(isAlive(armed.details.pid), true, "persisted bash_background must survive session_shutdown");
+
+		const h2 = createHarness();
+		await h2.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		const list2 = h2.tools.get("background_list");
+		const listed = await list2.execute("list", {}, undefined, undefined, ctx);
+		assert.equal(listed.details.jobs.length, 1);
+		assert.equal(listed.details.jobs[0].id, armed.details.id);
+		assert.equal(listed.details.jobs[0].pid, armed.details.pid);
+
+		// A new job armed in session 2 must not collide with the re-attached job's id.
+		const bg2 = h2.tools.get("bash_background");
+		const second = await bg2.execute(
+			"bg2",
+			{ command: "true", timeout: "10s", description: "no-id-collision" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.notEqual(second.details.id, armed.details.id);
+		await waitFor(() => h2.messages.some((m) => m.includes("no-id-collision")), 2000);
+		await h2.emit("agent_settled");
+		removeLog(second.details.logpath);
+
+		// Release the gate so the re-attached job exits and wakes session 2.
+		writeFileSync(gate, "go");
+		await waitFor(() => h2.messages.some((m) => m.includes("survive-refresh")), 4000);
+		const wake = h2.messages.find((m) => m.includes("survive-refresh"));
+		assert.match(wake, /exited with code 7/);
+		assert.match(wake, new RegExp(armed.details.logpath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.match(readFileSync(armed.details.logpath, "utf8"), /resumed-ok/);
+		assert.equal(h1.messages.length, 0, "shut-down session must not receive wakes");
+	} finally {
+		try {
+			process.kill(-armed.details.pid, "SIGKILL");
+		} catch {}
+		rmSync(dir, { recursive: true, force: true });
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
+});
+
+test("persisted bash_background job that finishes while offline delivers wake on resume", async () => {
+	const sessionId = `test-offline-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const ctx = sessionCtx(sessionId);
+	const h1 = createHarness();
+	await h1.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+	const bg1 = h1.tools.get("bash_background");
+	const armed = await bg1.execute(
+		"bg",
+		{ command: `sleep 0.15; echo offline-done; exit 4`, timeout: "30s", description: "offline-finish" },
+		undefined,
+		undefined,
+		ctx,
+	);
+	try {
+		await h1.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		await waitFor(() => !isAlive(armed.details.pid), 4000);
+		await waitFor(() => existsSync(`${armed.details.logpath}.exit.json`), 2000);
+
+		const h2 = createHarness();
+		await h2.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		await waitFor(() => h2.messages.some((m) => m.includes("offline-finish")), 4000);
+		const wake = h2.messages.find((m) => m.includes("offline-finish"));
+		assert.match(wake, /exited with code 4/);
+		assert.match(readFileSync(armed.details.logpath, "utf8"), /offline-done/);
+		assert.equal(existsSync(`${armed.details.logpath}.exit.json`), false, "exit sidecar should be cleaned up");
+	} finally {
+		try {
+			process.kill(-armed.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
+});
+
+test("a different sessionId (e.g. fork) does not re-attach another session's persisted job", async () => {
+	const sessionA = `test-iso-a-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const sessionB = `test-iso-b-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const hA = createHarness();
+	await hA.emit("session_start", { type: "session_start", reason: "startup" }, sessionCtx(sessionA));
+
+	const armed = await hA.tools
+		.get("bash_background")
+		.execute("bg", { command: "sleep 10", timeout: "30s", description: "owned-by-a" }, undefined, undefined, sessionCtx(sessionA));
+	try {
+		await hA.emit("session_shutdown", { type: "session_shutdown", reason: "fork" }, sessionCtx(sessionA));
+
+		const hB = createHarness();
+		await hB.emit("session_start", { type: "session_start", reason: "fork" }, sessionCtx(sessionB));
+		const listed = await hB.tools.get("background_list").execute("list", {}, undefined, undefined, sessionCtx(sessionB));
+		assert.deepEqual(listed.details.jobs, []);
+
+		// Re-attach on A and stop it cleanly.
+		const hA2 = createHarness();
+		await hA2.emit("session_start", { type: "session_start", reason: "resume" }, sessionCtx(sessionA));
+		await hA2.tools.get("background_stop").execute("stop", { id: armed.details.id }, undefined, undefined, sessionCtx(sessionA));
+		await waitFor(() => !isAlive(armed.details.pid), 4000);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.deepEqual(hA2.messages, [], "stopped re-attached job must not emit a wake");
+	} finally {
+		try {
+			process.kill(-armed.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
+});
+
+test("ephemeral bash_background job (no sessionId) is still killed on session_shutdown", async () => {
+	const h = createHarness();
+	const armed = await h.tools
+		.get("bash_background")
+		.execute("bg", { command: "sleep 10", timeout: "30s", description: "ephemeral" }, undefined, undefined, { cwd: process.cwd() });
+	try {
+		await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		await waitFor(() => !isAlive(armed.details.pid), 4000);
+	} finally {
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
+});
+
+test("orphaned supervisor enforces fallback timeout and records timedOut for resume", async () => {
+	const sessionId = `test-orphan-to-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const ctx = sessionCtx(sessionId);
+	const h1 = createHarness();
+	await h1.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+	const armed = await h1.tools
+		.get("bash_background")
+		.execute("bg", { command: "sleep 30", timeout: "200ms", description: "orphan-timeout" }, undefined, undefined, ctx);
+	try {
+		await h1.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		// Supervisor fallback fires at timeoutMs + 2500ms.
+		await waitFor(() => !isAlive(armed.details.pid), 6000);
+		await waitFor(() => existsSync(`${armed.details.logpath}.exit.json`), 2000);
+
+		const h2 = createHarness();
+		await h2.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		await waitFor(() => h2.messages.some((m) => m.includes("orphan-timeout")), 4000);
+		const wake = h2.messages.find((m) => m.includes("orphan-timeout"));
+		assert.match(wake, /timed out after 200ms/);
+	} finally {
+		try {
+			process.kill(-armed.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
+});
+
+test("re-attach rejects a reused PID belonging to an unrelated process and never signals it", async () => {
+	const sessionId = `test-pid-reuse-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+	const hash = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+	const statePath = join(tmpdir(), `pi-bg-state-${safe}-${hash}.json`);
+	const fakeLog = join(tmpdir(), `pi-bg-reuse-${Date.now()}.log`);
+	const fakeExit = `${fakeLog}.exit.json`;
+	const bystander = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+	try {
+		writeFileSync(
+			statePath,
+			JSON.stringify([
+				{
+					id: "bg-9",
+					pid: bystander.pid,
+					description: "stale-pid",
+					command: "echo old",
+					logpath: fakeLog,
+					exitPath: fakeExit,
+					timeout: "100ms",
+					deadlineMs: Date.now() - 1000,
+				},
+			]),
+		);
+
+		const h = createHarness();
+		const ctx = sessionCtx(sessionId);
+		await h.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		const listed = await h.tools.get("background_list").execute("list", {}, undefined, undefined, ctx);
+		assert.deepEqual(listed.details.jobs, [], "must not attach to an unrelated process");
+		await waitFor(() => h.messages.some((m) => m.includes("stale-pid")), 3000);
+		assert.match(h.messages[0], /exited while session was offline/);
+		assert.equal(isAlive(bystander.pid), true, "unrelated process must never be signalled");
+	} finally {
+		try {
+			process.kill(-bystander.pid, "SIGKILL");
+		} catch {}
+		removeLog(statePath);
+		removeLog(fakeLog);
+		removeLog(fakeExit);
+	}
+});
+
+test("offline exit wake survives a second session_shutdown before delivery acknowledgement", async () => {
+	const sessionId = `test-ack-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const ctx = sessionCtx(sessionId);
+	const h1 = createHarness();
+	await h1.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+	const armed = await h1.tools
+		.get("bash_background")
+		.execute("bg", { command: `echo keep-wake; exit 2`, timeout: "30s", description: "double-restart" }, undefined, undefined, ctx);
+	try {
+		await h1.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		await waitFor(() => !isAlive(armed.details.pid), 4000);
+		await waitFor(() => existsSync(`${armed.details.logpath}.exit.json`), 2000);
+
+		// Resume #1 shuts down immediately before the 50ms pump can deliver/ack the wake.
+		const h2 = createHarness();
+		await h2.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+		await h2.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx);
+		assert.equal(h2.messages.length, 0);
+		assert.equal(existsSync(`${armed.details.logpath}.exit.json`), true, "exit sidecar must remain until ack");
+
+		// Resume #2 delivers the wake and cleans up on message_end ack.
+		const h3 = createHarness();
+		await h3.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+		await waitFor(() => h3.messages.some((m) => m.includes("double-restart")), 4000);
+		assert.match(h3.messages[0], /exited with code 2/);
+		await waitFor(() => !existsSync(`${armed.details.logpath}.exit.json`), 2000);
+	} finally {
+		try {
+			process.kill(-armed.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(armed.details.logpath);
+		removeLog(`${armed.details.logpath}.exit.json`);
+	}
 });

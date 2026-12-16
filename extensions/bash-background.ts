@@ -20,9 +20,21 @@
  *   or symlink src/index.ts into ~/.pi/agent/extensions/ (see README).
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { constants, closeSync, openSync, readdirSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
@@ -36,13 +48,20 @@ interface Job {
 	description: string;
 	command: string;
 	logpath: string;
-	child: ChildProcess;
+	pid?: number;
+	child?: ChildProcess;
 	stopped: boolean; // user stopped it intentionally -> suppress wakes
 	done: boolean; // dedup: error+exit can both fire -> finish at most once
 	timeout?: string;
 	timedOut?: boolean;
 	timeoutHandle?: ReturnType<typeof setTimeout>;
 	killHandle?: ReturnType<typeof setTimeout>;
+	// background persistence / re-attach state:
+	sessionId?: string;
+	exitPath?: string;
+	deadlineMs?: number;
+	persisted?: boolean;
+	pollTimer?: ReturnType<typeof setInterval>;
 	// monitor-only state:
 	logfd?: number;
 	pending?: string[]; // complete lines not yet delivered
@@ -53,6 +72,24 @@ interface Job {
 	flushTimer?: ReturnType<typeof setInterval>;
 	everProduced?: boolean; // the pipeline has emitted at least one byte
 	silenceHandle?: ReturnType<typeof setTimeout>; // one-shot "filter matched nothing" warning
+}
+
+interface PersistedJob {
+	id: string;
+	pid: number;
+	description: string;
+	command: string;
+	logpath: string;
+	exitPath: string;
+	timeout: string;
+	deadlineMs: number;
+}
+
+interface ExitRecord {
+	code: number | null;
+	signal: NodeJS.Signals | null;
+	timedOut?: boolean;
+	finishedAt?: number;
 }
 
 // monitor: how often to deliver accumulated new output, and how much to keep
@@ -80,6 +117,11 @@ function formatDurationMs(ms: number) {
 }
 const LOG_RETENTION_MS = 24 * 60 * 60 * 1000;
 const LOG_PREFIX = "pi-bg-";
+const STATE_PREFIX = "pi-bg-state-";
+const REATTACH_POLL_MS = 250;
+// Give pi's own timeoutHandle priority while pi is alive, while ensuring an
+// orphaned supervisor still enforces its timeout and cannot leak indefinitely.
+const SUPERVISOR_TIMEOUT_GRACE_MS = 2500;
 const DURATION_PATTERN = "^[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h)$";
 const DURATION_RE = /^([0-9]+(?:\.[0-9]+)?)(ms|s|m|h)$/;
 const MILLISECONDS_PER_UNIT = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 } as const;
@@ -111,21 +153,51 @@ const WATCH_SHAPED =
 
 const SUPERVISOR_SOURCE = [
 	'const { spawn, spawnSync } = require("node:child_process");',
-	"const [shell, command] = process.argv.slice(1);",
+	'const { renameSync, writeFileSync } = require("node:fs");',
+	"const [shell, command, exitPath, fallbackTimeoutMsRaw] = process.argv.slice(1);",
+	"const fallbackTimeoutMs = fallbackTimeoutMsRaw ? Number(fallbackTimeoutMsRaw) : 0;",
 	'process.on("SIGTERM", () => {});',
 	'process.on("SIGINT", () => {});',
+	"let timedOut = false;",
+	"let recorded = false;",
+	"function recordExit(code, signal) {",
+	"  if (!exitPath || recorded) return;",
+	"  recorded = true;",
+	"  const tmp = `${exitPath}.${process.pid}.tmp`;",
+	"  try {",
+	"    writeFileSync(tmp, JSON.stringify({ code, signal, timedOut, finishedAt: Date.now() }), { mode: 0o600 });",
+	"    renameSync(tmp, exitPath);",
+	"  } catch {}",
+	"}",
 	'const child = spawn(shell, ["-c", command], { stdio: "inherit" });',
-	'child.on("error", () => process.exit(1));',
-	'child.on("exit", (code) => {',
-	'  const check = () => {',
+	"let fallbackTimer;",
+	"let fallbackKillTimer;",
+	"if (fallbackTimeoutMs > 0 && Number.isFinite(fallbackTimeoutMs)) {",
+	"  fallbackTimer = setTimeout(() => {",
+	"    timedOut = true;",
+	'    try { process.kill(-process.pid, "SIGTERM"); } catch {}',
+	"    fallbackKillTimer = setTimeout(() => {",
+	'      recordExit(null, "SIGKILL");',
+	'      try { process.kill(-process.pid, "SIGKILL"); } catch {}',
+	"    }, 2000);",
+	"    fallbackKillTimer.unref();",
+	"  }, fallbackTimeoutMs);",
+	"  fallbackTimer.unref();",
+	"}",
+	'child.on("error", () => { recordExit(1, null); process.exit(1); });',
+	'child.on("exit", (code, signal) => {',
+	"  const check = () => {",
 	'    const result = spawnSync("ps", ["-o", "pid=", "-g", String(process.pid)], { encoding: "utf8", detached: true });',
-	'    if (result.status !== 0) return setTimeout(check, 50);',
-	'    const others = result.stdout.split(/\\s+/).filter(Boolean).some((pid) => Number(pid) !== process.pid);',
-	'    if (others) return setTimeout(check, 50);',
-	'    process.exit(code ?? 1);',
-	'  };',
-	'  check();',
-	'});',
+	"    if (result.status !== 0) return setTimeout(check, 50);",
+	"    const others = result.stdout.split(/\\s+/).filter(Boolean).some((pid) => Number(pid) !== process.pid);",
+	"    if (others) return setTimeout(check, 50);",
+	"    if (fallbackTimer) clearTimeout(fallbackTimer);",
+	"    if (fallbackKillTimer) clearTimeout(fallbackKillTimer);",
+	"    recordExit(code, signal);",
+	"    process.exit(code ?? 1);",
+	"  };",
+	"  check();",
+	"});",
 ].join("\n");
 
 function createLogFile(id: string): { logpath: string; logfd: number } {
@@ -134,10 +206,98 @@ function createLogFile(id: string): { logpath: string; logfd: number } {
 	return { logpath, logfd: openSync(logpath, flags, 0o600) };
 }
 
+function statePathFor(sessionId: string): string {
+	const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+	const hash = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+	return join(tmpdir(), `${STATE_PREFIX}${safe}-${hash}.json`);
+}
+
+function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err: unknown) {
+		return (err as NodeJS.ErrnoException)?.code === "EPERM";
+	}
+}
+
+// Verify a persisted PID still belongs to OUR detached supervisor process group
+// (leader PGID === pid and argv contains this job's unique UUID exitPath) so OS
+// PID reuse can never cause re-attach or killTree to signal an unrelated group.
+function isSupervisorAlive(pid: number, exitPath: string): boolean {
+	if (!isProcessAlive(pid)) return false;
+	const result = spawnSync("ps", ["-p", String(pid), "-o", "pgid=,args="], { encoding: "utf8" });
+	if (result.status !== 0) return false;
+	const line = result.stdout.trim();
+	if (!line) return false;
+	const match = /^(\d+)\s+([\s\S]+)$/.exec(line);
+	if (!match) return false;
+	return Number(match[1]) === pid && match[2]!.includes(exitPath);
+}
+
+function writeExitRecord(exitPath: string, rec: ExitRecord): void {
+	const tmp = `${exitPath}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+		renameSync(tmp, exitPath);
+	} catch {
+		try {
+			unlinkSync(tmp);
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+function readExitRecord(exitPath: string): ExitRecord | undefined {
+	try {
+		const raw = JSON.parse(readFileSync(exitPath, "utf8")) as Partial<ExitRecord>;
+		if (typeof raw !== "object" || raw === null) return undefined;
+		return {
+			code: typeof raw.code === "number" ? raw.code : null,
+			signal: typeof raw.signal === "string" ? (raw.signal as NodeJS.Signals) : null,
+			timedOut: Boolean(raw.timedOut),
+			finishedAt: typeof raw.finishedAt === "number" ? raw.finishedAt : undefined,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function readPersistedState(sessionId: string): PersistedJob[] {
+	try {
+		const raw = JSON.parse(readFileSync(statePathFor(sessionId), "utf8"));
+		if (!Array.isArray(raw)) return [];
+		return raw.filter(
+			(item): item is PersistedJob =>
+				typeof item === "object" &&
+				item !== null &&
+				typeof item.id === "string" &&
+				typeof item.pid === "number" &&
+				typeof item.description === "string" &&
+				typeof item.command === "string" &&
+				typeof item.logpath === "string" &&
+				typeof item.exitPath === "string" &&
+				typeof item.timeout === "string" &&
+				typeof item.deadlineMs === "number",
+		);
+	} catch {
+		return [];
+	}
+}
+
 function cleanupOldLogs(now = Date.now()): void {
 	try {
 		for (const name of readdirSync(tmpdir())) {
-			if (!name.startsWith(LOG_PREFIX) || !name.endsWith(".log")) continue;
+			if (!name.startsWith(LOG_PREFIX)) continue;
+			if (
+				!name.endsWith(".log") &&
+				!name.endsWith(".exit.json") &&
+				!name.endsWith(".tmp") &&
+				!name.startsWith(STATE_PREFIX)
+			) {
+				continue;
+			}
 			const path = join(tmpdir(), name);
 			try {
 				if (now - statSync(path).mtimeMs > LOG_RETENTION_MS) unlinkSync(path);
@@ -167,8 +327,104 @@ function scheduleLogCleanup(logpath: string): void {
  */
 export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number }) {
 	const jobs = new Map<string, Job>();
+	// Finished persisted jobs whose exit wake has not yet been acknowledged by
+	// message_end / accepted agent_settled. Keeping them in the session state
+	// file until ack prevents losing an exit wake if session_shutdown fires first.
+	const pendingAckJobs = new Map<string, { sessionId: string; entry: PersistedJob }>();
 	let seq = 0;
+	let currentSessionId: string | undefined;
 	cleanupOldLogs();
+
+	function getSessionId(ctx?: ExtensionContext): string | undefined {
+		const id = ctx?.sessionManager?.getSessionId?.();
+		return typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined;
+	}
+
+	function toPersistedJob(job: Job): PersistedJob | undefined {
+		if (
+			job.kind !== "background" ||
+			!job.persisted ||
+			job.pid === undefined ||
+			!job.exitPath ||
+			!job.timeout ||
+			job.deadlineMs === undefined
+		) {
+			return undefined;
+		}
+		return {
+			id: job.id,
+			pid: job.pid,
+			description: job.description,
+			command: job.command,
+			logpath: job.logpath,
+			exitPath: job.exitPath,
+			timeout: job.timeout,
+			deadlineMs: job.deadlineMs,
+		};
+	}
+
+	function syncPersistedState(sessionId: string | undefined): void {
+		if (!sessionId) return;
+		const path = statePathFor(sessionId);
+		const byId = new Map<string, PersistedJob>();
+		for (const job of jobs.values()) {
+			if (job.sessionId !== sessionId || job.done || job.stopped) continue;
+			const entry = toPersistedJob(job);
+			if (entry) byId.set(entry.id, entry);
+		}
+		for (const pending of pendingAckJobs.values()) {
+			if (pending.sessionId !== sessionId) continue;
+			if (!byId.has(pending.entry.id)) byId.set(pending.entry.id, pending.entry);
+		}
+		const entries = [...byId.values()];
+		if (entries.length === 0) {
+			try {
+				unlinkSync(path);
+			} catch {
+				/* already removed */
+			}
+			return;
+		}
+		const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(tmp, JSON.stringify(entries), { mode: 0o600 });
+			renameSync(tmp, path);
+		} catch {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	function acknowledgeWakes(batch: DeferredWake[]): void {
+		const touchedSessions = new Set<string>();
+		for (const wake of batch) {
+			const pending = pendingAckJobs.get(wake.jobId);
+			if (!pending) continue;
+			pendingAckJobs.delete(wake.jobId);
+			touchedSessions.add(pending.sessionId);
+			try {
+				unlinkSync(pending.entry.exitPath);
+			} catch {
+				/* already removed */
+			}
+			scheduleLogCleanup(pending.entry.logpath);
+		}
+		for (const sid of touchedSessions) syncPersistedState(sid);
+	}
+
+	function formatBackgroundExit(
+		description: string,
+		id: string,
+		logpath: string,
+		timeout: string,
+		rec: ExitRecord,
+	): string {
+		const outcome = rec.timedOut ? `timed out after ${timeout}` : exitClause(rec.code, rec.signal);
+		return `[bash_background:${description}] (${id}) ${outcome}. Combined output is in ${logpath} — Read it to see the results.`;
+	}
 
 	type DeferredWake = { jobId: string; text: string; silenceWarning?: boolean };
 
@@ -305,10 +561,12 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 	pi.on("message_end", (event) => {
 		const message = event.message as { customType?: string; details?: { wakeId?: string } };
 		if (inFlightId !== undefined && message?.customType === "monitor" && message.details?.wakeId === inFlightId) {
+			const acked = inFlight;
 			inFlight = [];
 			inFlightId = undefined;
 			sawAgentStartSinceSend = false;
 			rejectStreak = 0;
+			acknowledgeWakes(acked);
 		}
 		return undefined;
 	});
@@ -333,6 +591,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			// A run did begin, so the message was accepted and its message_end either
 			// already arrived or is immediately behind it. Resending would duplicate.
 			rejectStreak = 0;
+			acknowledgeWakes(batch);
 		}
 		dispatchPendingWakes();
 	});
@@ -425,21 +684,26 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 	}
 
 	function killTree(job: Job, immediate = false) {
-		const { child } = job;
-		if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+		const { child, pid } = job;
+		if (pid === undefined) return;
+		if (child) {
+			if (child.exitCode !== null || child.signalCode !== null) return;
+		} else if (!job.exitPath || !isSupervisorAlive(pid, job.exitPath)) {
+			return;
+		}
 		if (job.killHandle) {
 			if (!immediate) return;
 			clearTimeout(job.killHandle);
 			job.killHandle = undefined;
 		}
 		try {
-			process.kill(-child.pid, "SIGTERM");
+			process.kill(-pid, "SIGTERM");
 		} catch {
 			return;
 		}
 		if (immediate) {
 			try {
-				process.kill(-child.pid, "SIGKILL");
+				process.kill(-pid, "SIGKILL");
 			} catch {
 				/* already gone */
 			}
@@ -449,9 +713,16 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			job.killHandle = undefined;
 			// A live leader proves this is still the original process group; once
 			// it exits, its numeric PGID must never be signalled again.
-			if (child.exitCode !== null || child.signalCode !== null) return;
+			if (child) {
+				if (child.exitCode !== null || child.signalCode !== null) return;
+			} else {
+				if (!job.exitPath || existsSync(job.exitPath) || !isSupervisorAlive(pid, job.exitPath)) return;
+			}
+			if (job.timedOut && job.exitPath && !existsSync(job.exitPath)) {
+				writeExitRecord(job.exitPath, { code: null, signal: "SIGKILL", timedOut: true, finishedAt: Date.now() });
+			}
 			try {
-				process.kill(-child.pid!, "SIGKILL");
+				process.kill(-pid, "SIGKILL");
 			} catch {
 				/* already gone */
 			}
@@ -561,10 +832,27 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		if (job.killHandle) clearTimeout(job.killHandle);
 		if (job.flushTimer) clearInterval(job.flushTimer);
 		if (job.silenceHandle) clearTimeout(job.silenceHandle);
+		if (job.pollTimer) clearInterval(job.pollTimer);
 		dropPendingSilenceWake(job.id);
 		closeLog(job);
 		jobs.delete(job.id);
-		scheduleLogCleanup(job.logpath);
+		const persistedEntry = !job.stopped && job.sessionId ? toPersistedJob(job) : undefined;
+		if (persistedEntry && job.sessionId) {
+			// Retain persisted state + exit sidecar until message_end acknowledges
+			// delivery, so a shutdown while the wake is deferred cannot lose it.
+			pendingAckJobs.set(job.id, { sessionId: job.sessionId, entry: persistedEntry });
+			syncPersistedState(job.sessionId);
+		} else {
+			if (job.persisted) syncPersistedState(job.sessionId);
+			if (job.exitPath) {
+				try {
+					unlinkSync(job.exitPath);
+				} catch {
+					/* already removed */
+				}
+			}
+			scheduleLogCleanup(job.logpath);
+		}
 		if (!job.stopped) enqueueWake(job.id, text);
 	}
 
@@ -626,14 +914,30 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			}
 			const { logpath, logfd } = log;
 
+			const exitPath = `${logpath}.exit.json`;
+			const deadlineMs = Date.now() + timeoutMs;
+			const sessionId = getSessionId(ctx) ?? currentSessionId;
+			if (sessionId) currentSessionId = sessionId;
+
 			let child: ChildProcess;
 			try {
-				child = spawn(process.execPath, ["-e", SUPERVISOR_SOURCE, process.env.SHELL || "/bin/sh", params.command], {
-					cwd: ctx.cwd,
-					env: process.env,
-					detached: true,
-					stdio: ["ignore", logfd, logfd], // stdout+stderr -> logfile
-				});
+				child = spawn(
+					process.execPath,
+					[
+						"-e",
+						SUPERVISOR_SOURCE,
+						process.env.SHELL || "/bin/sh",
+						params.command,
+						exitPath,
+						String(timeoutMs + SUPERVISOR_TIMEOUT_GRACE_MS),
+					],
+					{
+						cwd: ctx.cwd,
+						env: process.env,
+						detached: true,
+						stdio: ["ignore", logfd, logfd], // stdout+stderr -> logfile
+					},
+				);
 			} catch (err) {
 				closeSync(logfd);
 				return errorResult(id, `Failed to spawn: ${String(err)}`);
@@ -646,12 +950,18 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 				description,
 				command: params.command,
 				logpath,
+				pid: child.pid,
 				child,
 				stopped: false,
 				done: false,
 				timeout: params.timeout,
+				sessionId,
+				exitPath,
+				deadlineMs,
+				persisted: Boolean(sessionId),
 			};
 			jobs.set(id, job);
+			if (job.persisted) syncPersistedState(sessionId);
 			job.timeoutHandle = setTimeout(() => {
 				if (job.done) return;
 				job.timedOut = true;
@@ -746,6 +1056,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 				description,
 				command: params.command,
 				logpath,
+				pid: child.pid,
 				child,
 				stopped: false,
 				done: false,
@@ -820,9 +1131,20 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			}
 			if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
 			if (job.flushTimer) clearInterval(job.flushTimer);
+			if (job.pollTimer) clearInterval(job.pollTimer);
 			closeLog(job);
-			killTree(job);
 			jobs.delete(params.id);
+			pendingAckJobs.delete(params.id);
+			if (job.persisted) syncPersistedState(job.sessionId);
+			killTree(job);
+			if (job.exitPath) {
+				try {
+					unlinkSync(job.exitPath);
+				} catch {
+					/* not written yet or already removed */
+				}
+				scheduleLogCleanup(job.exitPath);
+			}
 			return {
 				content: [
 					{ type: "text", text: `Stopped ${params.id} ("${job.description}"). Output remains in ${job.logpath}.` },
@@ -844,14 +1166,14 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			if (live.length === 0) {
 				return { content: [{ type: "text", text: "No background jobs running." }], details: { jobs: [] } };
 			}
-			const lines = live.map((j) => `${j.id}  [${j.kind}]  pid ${j.child.pid}  "${j.description}"  -> ${j.logpath}`);
+			const lines = live.map((j) => `${j.id}  [${j.kind}]  pid ${j.pid}  "${j.description}"  -> ${j.logpath}`);
 			return {
 				content: [{ type: "text", text: `Running jobs:\n${lines.join("\n")}` }],
 				details: {
 					jobs: live.map((j) => ({
 						id: j.id,
 						kind: j.kind,
-						pid: j.child.pid,
+						pid: j.pid,
 						description: j.description,
 						logpath: j.logpath,
 					})),
@@ -885,14 +1207,140 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 	pi.registerTool(backgroundStop);
 	pi.registerTool(backgroundList);
 
-	// Best-effort cleanup so we never leak detached process groups.
+	function reattachPersistedJobs(sessionId: string) {
+		const entries = readPersistedState(sessionId);
+		if (entries.length === 0) return;
+
+		let queuedOfflineWake = false;
+		for (const entry of entries) {
+			const match = /^bg-(\d+)$/.exec(entry.id);
+			if (match) seq = Math.max(seq, Number(match[1]) + 1);
+			if (jobs.has(entry.id) || pendingAckJobs.has(entry.id)) continue;
+
+			const queueOfflineWake = (text: string) => {
+				pendingAckJobs.set(entry.id, { sessionId, entry });
+				deferredWakes.push({ jobId: entry.id, text });
+				queuedOfflineWake = true;
+			};
+
+			const existing = readExitRecord(entry.exitPath);
+			if (existing) {
+				queueOfflineWake(formatBackgroundExit(entry.description, entry.id, entry.logpath, entry.timeout, existing));
+				continue;
+			}
+			if (!isSupervisorAlive(entry.pid, entry.exitPath)) {
+				const raced = readExitRecord(entry.exitPath);
+				if (raced) {
+					queueOfflineWake(formatBackgroundExit(entry.description, entry.id, entry.logpath, entry.timeout, raced));
+				} else {
+					queueOfflineWake(
+						`[bash_background:${entry.description}] (${entry.id}) exited while session was offline ` +
+							`(exit status unavailable). Combined output is in ${entry.logpath} — Read it to see the results.`,
+					);
+				}
+				continue;
+			}
+
+			const job: Job = {
+				id: entry.id,
+				kind: "background",
+				description: entry.description,
+				command: entry.command,
+				logpath: entry.logpath,
+				pid: entry.pid,
+				stopped: false,
+				done: false,
+				timeout: entry.timeout,
+				sessionId,
+				exitPath: entry.exitPath,
+				deadlineMs: entry.deadlineMs,
+				persisted: true,
+			};
+			jobs.set(entry.id, job);
+
+			job.timeoutHandle = setTimeout(() => {
+				if (job.done) return;
+				job.timedOut = true;
+				killTree(job);
+			}, Math.max(0, entry.deadlineMs - Date.now()));
+			job.timeoutHandle.unref();
+
+			job.pollTimer = setInterval(() => {
+				if (job.done || job.stopped) return;
+				const rec = readExitRecord(entry.exitPath);
+				if (rec) {
+					finish(
+						job,
+						formatBackgroundExit(job.description, job.id, job.logpath, entry.timeout, {
+							...rec,
+							timedOut: rec.timedOut || job.timedOut,
+						}),
+					);
+					return;
+				}
+				if (!isSupervisorAlive(entry.pid, entry.exitPath)) {
+					const raced = readExitRecord(entry.exitPath);
+					if (raced) {
+						finish(
+							job,
+							formatBackgroundExit(job.description, job.id, job.logpath, entry.timeout, {
+								...raced,
+								timedOut: raced.timedOut || job.timedOut,
+							}),
+						);
+					} else if (job.timedOut) {
+						finish(
+							job,
+							`[bash_background:${job.description}] (${job.id}) timed out after ${entry.timeout}. ` +
+								`Combined output is in ${job.logpath} — Read it to see the results.`,
+						);
+					} else {
+						finish(
+							job,
+							`[bash_background:${job.description}] (${job.id}) exited (exit status unavailable). ` +
+								`Combined output is in ${job.logpath} — Read it to see the results.`,
+						);
+					}
+				}
+			}, REATTACH_POLL_MS);
+			job.pollTimer.unref();
+		}
+
+		syncPersistedState(sessionId);
+		if (queuedOfflineWake) armPump(50);
+	}
+
+	pi.on("session_start", (_event, ctx) => {
+		currentSessionId = getSessionId(ctx);
+		if (currentSessionId) reattachPersistedJobs(currentSessionId);
+	});
+
+	// Clean up monitors and ephemeral jobs; leave persisted finite bash_background
+	// supervisors alive so they can re-attach when the session resumes or reloads.
 	pi.on("session_shutdown", () => {
 		deferredWakes.length = 0;
+		pendingAckJobs.clear();
+		inFlight = [];
+		inFlightId = undefined;
+		sawAgentStartSinceSend = false;
+		if (pumpTimer !== undefined) {
+			clearTimeout(pumpTimer);
+			pumpTimer = undefined;
+		}
 		for (const job of jobs.values()) {
+			if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
+			if (job.killHandle) clearTimeout(job.killHandle);
+			if (job.flushTimer) clearInterval(job.flushTimer);
+			if (job.silenceHandle) clearTimeout(job.silenceHandle);
+			if (job.pollTimer) clearInterval(job.pollTimer);
+			if (job.kind === "background" && job.persisted) {
+				job.child?.removeAllListeners();
+				job.child?.unref();
+				continue;
+			}
 			job.stopped = true;
 			if (job.pending) job.pending.length = 0;
-			if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
-			if (job.flushTimer) clearInterval(job.flushTimer);
+			closeLog(job);
 			killTree(job, true);
 		}
 		jobs.clear();
