@@ -506,3 +506,54 @@ test("extractMiddleErrorSnippets ignores source raise/except/pytest.raises and o
 		);
 	}
 });
+
+test("tool_result keeps one diagnostic on success and makes room for long messages on failure", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-status-"));
+	try {
+		const { tool_result } = registerHandlers({ spillDir: dir });
+		const compiler = "src/foo.c:30:4: fatal error: " + "x".repeat(390);
+		const exception = "E   NameError: missing variable";
+		const output = [makeLines(200), "FAILED: build", compiler, makeLines(10), exception, makeLines(200)].join("\n");
+		for (const isError of [false, true]) {
+			const result = await tool_result({
+				toolName: "bash", toolCallId: "status", isError, content: [{ type: "text", text: output }],
+			});
+			const summary = result.content[0].text;
+			assert.ok(summary.includes("L202: src/foo.c:30:4: fatal error:"));
+			assert.equal(summary.includes(compiler), isError);
+			assert.equal(summary.includes(exception), isError);
+			assert.equal(summary.includes("FAILED: build"), isError);
+			if (!isError) assert.equal(summary.match(/^L\d+: /gm).length, 1);
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("repeated diagnostics already visible at the edges leave room for a new message", () => {
+	const head = "E   ValueError: already visible";
+	const tail = "done";
+	const repeated = Array(500).fill("\x1b[31m" + head + "\x1b[0m");
+	const text = [head, ...repeated, tail].join("\n");
+	assert.equal(extractMiddleErrorSnippets(text, head, tail), undefined);
+	const novel = "E   NameError: missing variable";
+	const mixed = [head, ...repeated, novel, tail].join("\n");
+	assert.ok(extractMiddleErrorSnippets(mixed, head, tail)?.block.includes(novel));
+});
+
+test("uses remaining space for long diagnostics", () => {
+	const lines = [
+		"f1.c:1:1: error: " + "a".repeat(480),
+		"E   NameError: " + "b".repeat(480),
+		"", "", "", "",
+		"f2.c:2:2: error: " + "c".repeat(440),
+	];
+	const result = extractMiddleErrorSnippets(lines.join("\n"), "", "");
+	assert.ok(result.block.includes("L7: f2.c:2:2: error: "));
+	assert.ok(Buffer.byteLength(result.block) <= DEFAULT_MIDDLE_ERROR_BYTES);
+});
+
+test("recognizes failed pytest node IDs on Windows", () => {
+	const id = String.raw`C:\work\tests\test_x.py::test_y FAILED`;
+	assert.ok(extractMiddleErrorSnippets(id, "", "")?.block.includes(id));
+});

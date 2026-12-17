@@ -54,15 +54,23 @@ export interface MiddleErrorExtraction {
 }
 
 const MAX_EXCERPT_LINE_BYTES = 300;
+const MAX_DIAGNOSTIC_BYTES = 512;
+const PER_KIND = 4;
+const PRIORITY = ["compiler", "exception", "fatal", "log", "status"] as const;
+type DiagnosticKind = typeof PRIORITY[number];
+
 // Prefer messages with a location or exception type over progress and status lines.
-function diagnosticKind(line: string, successful: boolean) {
-	const text = line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+function normalizedLine(line: string) {
+	return line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+}
+
+function diagnosticKind(text: string, successful: boolean): DiagnosticKind | undefined {
 	if (/^\S+:(?:\d+:){1,2} (?:fatal )?error:|^(?:.*?\(\d+,\d+\): )?error TS\d+:|^error\[E\d+\]:/.test(text)) return "compiler";
 	if (/^(?:E +)?(?:[\w.]+(?:Error|Exception)|Error|Exception):\s+\S/.test(text)) return "exception";
 	if (/^(?:fatal:|panic:|npm (?:ERR!|error) |Segmentation fault\b|Caused by:)/.test(text)) return "fatal";
 	if (/^(?:ERROR|FATAL|PANIC)[: ]/.test(text) && !/^(?:ERROR|FATAL|PANIC)[: ]+0\b/.test(text)) return "log";
 	if (successful) return;
-	if (/^(?:FAIL(?:ED)?[ :]|\S+::\S+ +(?:FAILED|ERROR)\b|Traceback \(most recent call last\):|(?:Command failed with )?exit code [1-9]\d*\b)/.test(text)
+	if (/^(?:FAIL(?:ED)?[ :]|(?=\S+::\S)\S+ +(?:FAILED|ERROR)\b|Traceback \(most recent call last\):|(?:Command failed with )?exit code [1-9]\d*\b)/.test(text)
 		&& !/^FAIL(?:ED)?[: ]+0\b/.test(text)) return "status";
 }
 
@@ -135,17 +143,21 @@ export function extractMiddleErrorSnippets(
 	if (middleStart >= middleEnd) return undefined;
 
 	// Bound candidates per family, so even very late exceptions survive a compiler flood.
-	const groups = new Map<string, number[]>();
+	const groups = new Map<DiagnosticKind, number[]>();
+	const seen = new Set([...head.split("\n"), ...tail.split("\n")].map(normalizedLine));
 	let totalMatches = 0;
 	for (let i = middleStart; i < middleEnd; i++) {
-		const kind = diagnosticKind(lines[i], successful);
+		const line = normalizedLine(lines[i]);
+		const kind = diagnosticKind(line, successful);
 		if (!kind) continue;
 		totalMatches++;
 		const group = groups.get(kind) ?? [];
-		if (group.length < 4) group.push(i);
+		if (group.length >= PER_KIND || seen.has(line)) continue;
+		seen.add(line);
+		group.push(i);
 		groups.set(kind, group);
 	}
-	if (!totalMatches) return undefined;
+	if (!groups.size) return undefined;
 
 	const header = (shown: number) =>
 		`[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${shown}):`;
@@ -153,31 +165,32 @@ export function extractMiddleErrorSnippets(
 	const selected = new Map<number, string>();
 	let keptBytes = 0;
 	let shownMatches = 0;
-	function include(i: number) {
+	function include(i: number, limit = MAX_EXCERPT_LINE_BYTES) {
 		if (i < middleStart || i >= middleEnd || selected.has(i)) return;
 		const prefix = `L${i + 1}: `;
 		// Reserve a possible gap for each further line, then render in source order.
 		const overhead = (selected.size ? 5 : 1) + prefix.length;
 		const raw = lines[i].replace(/\r$/, "");
-		const cap = Math.min(MAX_EXCERPT_LINE_BYTES, remaining - overhead);
+		const cap = Math.min(limit, remaining - overhead);
 		if (cap < 8 || (selected.size && Buffer.byteLength(raw) > cap && cap < MAX_EXCERPT_LINE_BYTES)) return;
 		const content = truncateUtf8WithEllipsis(raw, cap);
 		const bytes = Buffer.byteLength(content);
 		selected.set(i, prefix + content);
 		remaining -= overhead + bytes;
 		keptBytes += bytes;
-		if (diagnosticKind(raw, successful)) shownMatches++;
+		if (diagnosticKind(normalizedLine(raw), successful)) shownMatches++;
 	}
 
 	// Spend the budget on distinct diagnostics before adding surrounding context.
-	const order = ["compiler", "exception", "fatal", "log", "status"];
-	for (let round = 0; round < 4; round++) {
-		for (const kind of order) {
+	const rounds = successful ? 1 : PER_KIND;
+	for (let round = 0; round < rounds; round++) {
+		for (const kind of PRIORITY) {
 			const i = groups.get(kind)?.[round];
-			if (i !== undefined) include(i);
+			if (i === undefined) continue;
+			const detailed = !successful && (kind === "compiler" || kind === "exception");
+			include(i, detailed ? MAX_DIAGNOSTIC_BYTES : MAX_EXCERPT_LINE_BYTES);
 			if (successful && selected.size) break;
 		}
-		if (successful) break;
 	}
 	if (!shownMatches) return undefined;
 	if (!successful) {
