@@ -34,6 +34,25 @@ ln -s /path/to/pi-extensions/extensions/account-mux.ts ~/.pi/agent/extensions/ac
 
 Then restart pi (or `/reload`). Bootstrap by logging into each account via `/login` and running `/account save <name>` after each, or `/account add <name> [provider]` to register an API key profile without `/login`.
 
+### action-fusion
+
+Extends Pi’s `edit` and `write` tools with an optional `then_run: { command, timeout? }` parameter to run a follow-up validation command in the same turn once the file mutation succeeds (eliminating edit→bash round-trips; 57.0% of clean Pi mutation turns / ~1,501 turns/month in local transcripts).
+
+Unlike SoL-Pi’s raw `createBashToolDefinition` bypass, `then_run` routes through all local bash guards:
+- Per-canonical-path sequential queue + post-mutation SHA-256 unchanged check
+- `bash-duration` unit-bearing timeout & 2-minute foreground cap
+- `local-parallelism-guard` pre-check
+- `output-spill` (>16 KB spill-to-file)
+- `grep-r-guard` advisory warnings
+
+Disable with `PI_ACTION_FUSION=off`.
+
+#### Install
+
+```bash
+ln -s /path/to/pi-extensions/extensions/action-fusion.ts ~/.pi/agent/extensions/action-fusion.ts
+```
+
 ### bash-background
 
 Run shell commands detached and wake the agent when they produce output or finish.

@@ -11,6 +11,7 @@
   "pi": {
     "extensions": [
       "./extensions/account-mux.ts",
+      "./extensions/action-fusion.ts",
       "./extensions/bash-background.ts",
       "./extensions/bash-duration.ts",
       "./extensions/claude-code.ts",
