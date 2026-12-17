@@ -1015,3 +1015,36 @@ test("offline exit wake survives a second session_shutdown before delivery ackno
 		removeLog(`${armed.details.logpath}.exit.json`);
 	}
 });
+
+test("live monitor is recorded in session state for idle-reap protection and pruned on shutdown", async () => {
+	const sessionId = `test-mon-state-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+	const hash = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+	const statePath = join(tmpdir(), `pi-bg-state-${safe}-${hash}.json`);
+	const ctx = sessionCtx(sessionId);
+	const h = createHarness();
+	await h.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+	const mon = await h.tools
+		.get("monitor")
+		.execute("mon", { command: `node -e "setInterval(() => {}, 1000)"`, description: "long-watch" }, undefined, undefined, ctx);
+	try {
+		assert.equal(existsSync(statePath), true, "live monitor must appear in session state file");
+		const entries = JSON.parse(readFileSync(statePath, "utf8"));
+		assert.equal(entries.length, 1);
+		assert.equal(entries[0].kind, "monitor");
+		assert.equal(entries[0].pid, mon.details.pid);
+		assert.equal(entries[0].exitPath, `${mon.details.logpath}.monitor`);
+
+		// On session_shutdown, monitor is killed and pruned from state file.
+		await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		await waitFor(() => !isAlive(mon.details.pid), 4000);
+		assert.equal(existsSync(statePath), false, "monitor entry must be pruned on session_shutdown");
+	} finally {
+		try {
+			process.kill(-mon.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(statePath);
+		removeLog(mon.details.logpath);
+	}
+});

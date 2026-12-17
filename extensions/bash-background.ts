@@ -76,13 +76,14 @@ interface Job {
 
 interface PersistedJob {
 	id: string;
+	kind?: Kind;
 	pid: number;
 	description: string;
 	command: string;
 	logpath: string;
 	exitPath: string;
 	timeout: string;
-	deadlineMs: number;
+	deadlineMs?: number;
 }
 
 interface ExitRecord {
@@ -273,13 +274,16 @@ function readPersistedState(sessionId: string): PersistedJob[] {
 				typeof item === "object" &&
 				item !== null &&
 				typeof item.id === "string" &&
+				(item.kind === undefined || item.kind === "background" || item.kind === "monitor") &&
 				typeof item.pid === "number" &&
 				typeof item.description === "string" &&
 				typeof item.command === "string" &&
 				typeof item.logpath === "string" &&
 				typeof item.exitPath === "string" &&
 				typeof item.timeout === "string" &&
-				typeof item.deadlineMs === "number",
+				(item.kind === "monitor"
+					? item.deadlineMs === undefined || typeof item.deadlineMs === "number"
+					: typeof item.deadlineMs === "number"),
 		);
 	} catch {
 		return [];
@@ -341,18 +345,27 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 	}
 
 	function toPersistedJob(job: Job): PersistedJob | undefined {
-		if (
-			job.kind !== "background" ||
-			!job.persisted ||
-			job.pid === undefined ||
-			!job.exitPath ||
-			!job.timeout ||
-			job.deadlineMs === undefined
-		) {
+		if (!job.persisted || job.pid === undefined || !job.exitPath) {
+			return undefined;
+		}
+		if (job.kind === "monitor") {
+			return {
+				id: job.id,
+				kind: "monitor",
+				pid: job.pid,
+				description: job.description,
+				command: job.command,
+				logpath: job.logpath,
+				exitPath: job.exitPath,
+				timeout: "",
+			};
+		}
+		if (!job.timeout || job.deadlineMs === undefined) {
 			return undefined;
 		}
 		return {
 			id: job.id,
+			kind: "background",
 			pid: job.pid,
 			description: job.description,
 			command: job.command,
@@ -836,7 +849,8 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		dropPendingSilenceWake(job.id);
 		closeLog(job);
 		jobs.delete(job.id);
-		const persistedEntry = !job.stopped && job.sessionId ? toPersistedJob(job) : undefined;
+		const persistedEntry =
+			job.kind === "background" && !job.stopped && job.sessionId ? toPersistedJob(job) : undefined;
 		if (persistedEntry && job.sessionId) {
 			// Retain persisted state + exit sidecar until message_end acknowledges
 			// delivery, so a shutdown while the wake is deferred cannot lose it.
@@ -1037,14 +1051,22 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			}
 			const { logpath, logfd } = log;
 
+			const markerPath = `${logpath}.monitor`;
+			const sessionId = getSessionId(ctx) ?? currentSessionId;
+			if (sessionId) currentSessionId = sessionId;
+
 			let child: ChildProcess;
 			try {
-				child = spawn(process.execPath, ["-e", SUPERVISOR_SOURCE, process.env.SHELL || "/bin/sh", params.command], {
-					cwd: ctx.cwd,
-					env: process.env,
-					detached: true,
-					stdio: ["ignore", "pipe", "pipe"], // capture lines ourselves
-				});
+				child = spawn(
+					process.execPath,
+					["-e", SUPERVISOR_SOURCE, process.env.SHELL || "/bin/sh", params.command, "", "0", markerPath],
+					{
+						cwd: ctx.cwd,
+						env: process.env,
+						detached: true,
+						stdio: ["ignore", "pipe", "pipe"], // capture lines ourselves
+					},
+				);
 			} catch (err) {
 				closeSync(logfd);
 				return errorResult(id, `Failed to spawn: ${String(err)}`);
@@ -1060,6 +1082,9 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 				child,
 				stopped: false,
 				done: false,
+				sessionId,
+				exitPath: markerPath,
+				persisted: Boolean(sessionId),
 				logfd,
 				pending: [],
 				pendingBytes: 0,
@@ -1068,6 +1093,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 				truncated: false,
 			};
 			jobs.set(id, job);
+			if (job.persisted) syncPersistedState(sessionId);
 
 			child.stdout?.on("data", (c: Buffer) => ingest(job, c));
 			child.stderr?.on("data", (c: Buffer) => ingest(job, c));
@@ -1213,6 +1239,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 
 		let queuedOfflineWake = false;
 		for (const entry of entries) {
+			if (entry.kind === "monitor" || entry.deadlineMs === undefined) continue;
 			const match = /^bg-(\d+)$/.exec(entry.id);
 			if (match) seq = Math.max(seq, Number(match[1]) + 1);
 			if (jobs.has(entry.id) || pendingAckJobs.has(entry.id)) continue;
@@ -1258,11 +1285,12 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			};
 			jobs.set(entry.id, job);
 
+			const deadlineMs = entry.deadlineMs;
 			job.timeoutHandle = setTimeout(() => {
 				if (job.done) return;
 				job.timedOut = true;
 				killTree(job);
-			}, Math.max(0, entry.deadlineMs - Date.now()));
+			}, Math.max(0, deadlineMs - Date.now()));
 			job.timeoutHandle.unref();
 
 			job.pollTimer = setInterval(() => {
@@ -1327,7 +1355,8 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			clearTimeout(pumpTimer);
 			pumpTimer = undefined;
 		}
-		for (const job of jobs.values()) {
+		const prunedMonitorSessions = new Set<string>();
+		for (const [id, job] of jobs.entries()) {
 			if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
 			if (job.killHandle) clearTimeout(job.killHandle);
 			if (job.flushTimer) clearInterval(job.flushTimer);
@@ -1342,7 +1371,10 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			if (job.pending) job.pending.length = 0;
 			closeLog(job);
 			killTree(job, true);
+			jobs.delete(id);
+			if (job.persisted && job.sessionId) prunedMonitorSessions.add(job.sessionId);
 		}
+		for (const sid of prunedMonitorSessions) syncPersistedState(sid);
 		jobs.clear();
 	});
 }
