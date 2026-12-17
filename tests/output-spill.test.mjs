@@ -271,8 +271,8 @@ test("omits error-excerpt block on clean logs, benign zero-error lines, or middl
 		);
 		lines[200] = "Summary: 0 errors, 0 failed, 128 passed";
 		lines[205] = "lint status: errors: 0, error_count=0, fail_count=0";
-		lines[210] = "tsc --no-error-truncation completed without error (exit code 0)";
-		lines[215] = "INFO: no errors detected in 42 modules";
+		lines[210] = "tsc --no-error-truncation --NO-ERROR-TRUNCATION completed without error (exit code 0)";
+		lines[215] = "INFO: no errors detected in 42 modules; PASS: 10, FAIL: 0, 0 FAIL";
 		const benignText = lines.join("\n");
 
 		const spilled = spillTextIfLarge(benignText, "clean-1", {
@@ -377,4 +377,68 @@ test("extracts multiple non-overlapping error anchors with gap marker", () => {
 	assert.ok(extracted.block.includes("L30: src/app.ts(10,5): error TS2322:"));
 	assert.ok(extracted.block.includes("\n...\n"));
 	assert.ok(extracted.block.includes("L70: Command failed with exit code 1"));
+});
+
+test("review regressions: no dangling context-only window, small budget still shows first match, CRLF, and 4KB threshold bound", async () => {
+	// 1. Dangling context-only last window must be dropped cleanly
+	const lines = Array.from({ length: 120 }, (_, i) => `ok-${i + 1}: ${"z".repeat(45)}`);
+	lines[20] = "ERROR: first failure in middle";
+	lines[35] = "ERROR: second failure in middle";
+	lines[50] = "ERROR: third failure in middle";
+	lines[65] = "ERROR: fourth failure in middle";
+	lines[74] = `benign-context-before-fifth: ${"q".repeat(260)}`;
+	lines[75] = "ERROR: fifth failure in middle";
+	const text = lines.join("\n");
+	const head = lines.slice(0, 10).join("\n");
+	const tail = lines.slice(-10).join("\n");
+
+	const extracted = extractMiddleErrorSnippets(text, head, tail, DEFAULT_MIDDLE_ERROR_BYTES);
+	assert.ok(extracted);
+	if (!extracted.block.includes("L76: ERROR: fifth failure")) {
+		assert.ok(!extracted.block.includes("L75: benign-context-before-fifth"), "must not emit orphan CONTEXT_BEFORE line");
+	}
+	assert.ok(!extracted.block.trimEnd().endsWith("..."), "must not end with dangling gap marker");
+
+	// 2. Small budget where CONTEXT_BEFORE would starve the first match still surfaces the match line
+	const smallBudgetLines = Array.from({ length: 40 }, (_, i) => `pad-${i + 1}`);
+	smallBudgetLines[19] = `long-before-context: ${"c".repeat(280)}`;
+	smallBudgetLines[20] = "ERROR: must still appear under tight budget";
+	const tight = extractMiddleErrorSnippets(
+		smallBudgetLines.join("\n"),
+		smallBudgetLines.slice(0, 5).join("\n"),
+		smallBudgetLines.slice(-5).join("\n"),
+		260,
+	);
+	assert.ok(tight);
+	assert.equal(tight.shownMatches, 1);
+	assert.ok(tight.block.includes("L21: ERROR: must still appear"));
+
+	// 3. CRLF lines strip trailing \r in excerpt while preserving exact line numbers
+	const crlfLines = Array.from({ length: 40 }, (_, i) => `row-${i + 1}`);
+	crlfLines[19] = "FATAL: crlf boom";
+	const crlfOut = extractMiddleErrorSnippets(
+		crlfLines.join("\r\n"),
+		crlfLines.slice(0, 5).join("\r\n"),
+		crlfLines.slice(-5).join("\r\n"),
+	);
+	assert.ok(crlfOut);
+	assert.ok(crlfOut.block.includes("L20: FATAL: crlf boom"));
+	assert.ok(!crlfOut.block.includes("\r"));
+
+	// 4. Low threshold (4096 B) clamps middleErrorBytes so summary stays smaller than totalBytes
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-4k-"));
+	try {
+		const errLines = Array.from({ length: 90 }, (_, i) => `ERROR line-${String(i + 1).padStart(3, "0")}: ${"e".repeat(32)}`);
+		const raw = errLines.join("\n");
+		const totalBytes = Buffer.byteLength(raw, "utf8");
+		assert.ok(totalBytes > 4096 && totalBytes < 5000);
+		const spilled = spillTextIfLarge(raw, "low-thresh", { spillDir: dir, thresholdBytes: 4096 });
+		assert.ok(spilled);
+		assert.ok(
+			Buffer.byteLength(spilled.summary, "utf8") < totalBytes,
+			`summary (${Buffer.byteLength(spilled.summary, "utf8")}) must be < totalBytes (${totalBytes})`,
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });

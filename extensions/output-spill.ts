@@ -57,7 +57,7 @@ const CONTEXT_BEFORE = 1;
 const CONTEXT_AFTER = 2;
 
 const BENIGN_ERROR_PHRASE_RE =
-	/\b(?:0\s+(?:errors?|failed|failures?)|(?:errors?|failed|failures?|error_count|fail_count)\s*[:=]\s*0\b|(?:no|without)\s+errors?\b|--no-error[\w-]*)/gi;
+	/(?:^|(?<=\s))--no-error[\w-]*|\b(?:0\s+(?:errors?|fails?|failed|failures?)|(?:errors?|fails?|failed|failures?|error_count|fail_count)\s*[:=]\s*0\b|(?:no|without)\s+errors?\b)/gi;
 
 const ERROR_ANCHOR_CS_RE =
 	/Traceback \(most recent call last\):|\b(?:Assertion|Syntax|Type|Reference|Runtime|Value|Key|Import|ModuleNotFound)Error\b|\bFAILED\b|\bFAIL(?=\s|:)|\bPANIC\b|\bpanic:|\bFATAL\b|\bfatal:|\bERROR\b|\berror\[E\d+\]|\berror TS\d+|\bSegmentation fault\b|\bnpm ERR!|\bCaused by:|\bException:/;
@@ -180,42 +180,70 @@ export function extractMiddleErrorSnippets(
 	let shownLines = 0;
 	let keptBytes = 0;
 
-	outer: for (let w = 0; w < windows.length; w++) {
-		const win = windows[w];
-		if (w > 0) {
-			// Emit "..." gap marker only if we still have room for the separator plus at least one line.
-			const sepCost = 4; // "\n..."
-			if (remainingBytes <= sepCost + 12) break;
-			outLines.push("...");
-			remainingBytes -= sepCost;
-		}
+	const formatWindow = (startIdx: number, endIdx: number, budget: number) => {
+		const winOut: string[] = [];
+		let winRemaining = budget;
+		let winMatches = 0;
+		let winKeptBytes = 0;
+		let truncated = false;
 
-		for (let i = win.start; i <= win.end; i++) {
+		for (let i = startIdx; i <= endIdx; i++) {
 			const rawLine = lines[i];
 			const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 			const prefix = `L${i + 1}: `;
 			const prefixBytes = Buffer.byteLength(prefix, "utf8");
 			const newlineBytes = 1; // "\n" joining header/previous line to this line
-			const availForContent = remainingBytes - newlineBytes - prefixBytes;
-			if (availForContent < 0) break outer;
-			if (cleanLine.length > 0 && availForContent < 8) break outer;
+			const availForContent = winRemaining - newlineBytes - prefixBytes;
+			if (availForContent < 0 || (cleanLine.length > 0 && availForContent < 8)) {
+				truncated = true;
+				break;
+			}
 
 			const lineCap = Math.min(MAX_EXCERPT_LINE_BYTES, availForContent);
 			const content = truncateUtf8WithEllipsis(cleanLine, lineCap);
 			const formatted = `${prefix}${content}`;
 			const formattedBytes = Buffer.byteLength(formatted, "utf8");
 
-			outLines.push(formatted);
-			remainingBytes -= newlineBytes + formattedBytes;
-			shownLines++;
-			keptBytes += Buffer.byteLength(content, "utf8");
-			if (matchedIndices.has(i)) shownMatches++;
+			winOut.push(formatted);
+			winRemaining -= newlineBytes + formattedBytes;
+			winKeptBytes += Buffer.byteLength(content, "utf8");
+			if (matchedIndices.has(i)) winMatches++;
 		}
-	}
+		return { winOut, winRemaining, winMatches, winKeptBytes, truncated };
+	};
 
-	// Trim trailing gap separator if no line from the next window fit.
-	while (outLines.length > 0 && outLines[outLines.length - 1] === "...") {
-		outLines.pop();
+	for (let w = 0; w < windows.length; w++) {
+		const win = windows[w];
+		const needsSep = outLines.length > 0;
+		const sepCost = needsSep ? 4 : 0; // "\n..."
+		if (needsSep && remainingBytes <= sepCost + 12) break;
+
+		let attempt = formatWindow(win.start, win.end, remainingBytes - sepCost);
+		if (attempt.winMatches === 0 && !needsSep) {
+			// If a long CONTEXT_BEFORE line starved the very first match, retry from the match line itself.
+			let firstMatch = -1;
+			for (let i = win.start; i <= win.end; i++) {
+				if (matchedIndices.has(i)) {
+					firstMatch = i;
+					break;
+				}
+			}
+			if (firstMatch > win.start) {
+				attempt = formatWindow(firstMatch, win.end, remainingBytes);
+			}
+		}
+
+		// Never commit a partial window that contains zero error anchors (avoids dangling "..." + benign context).
+		if (attempt.winMatches === 0) break;
+
+		if (needsSep) outLines.push("...");
+		outLines.push(...attempt.winOut);
+		remainingBytes = attempt.winRemaining;
+		shownMatches += attempt.winMatches;
+		shownLines += attempt.winOut.length;
+		keptBytes += attempt.winKeptBytes;
+
+		if (attempt.truncated) break;
 	}
 
 	if (outLines.length === 0 || shownMatches === 0) return undefined;
@@ -301,7 +329,10 @@ export function spillTextIfLarge(
 
 	const head = sliceUtf8Head(text, headBytes);
 	const tail = sliceUtf8Tail(text, tailBytes);
-	const middleErrorBytes = options.middleErrorBytes ?? DEFAULT_MIDDLE_ERROR_BYTES;
+	const middleErrorBytes = Math.min(
+		options.middleErrorBytes ?? DEFAULT_MIDDLE_ERROR_BYTES,
+		Math.max(0, Math.floor(thresholdBytes / 4)),
+	);
 	const middleErrors = extractMiddleErrorSnippets(text, head, tail, middleErrorBytes);
 	const totalLines = countLines(text);
 	const keptBytes = Math.min(
