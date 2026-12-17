@@ -348,6 +348,20 @@ Pure in-memory shell tokenization (~4 µs/call), ignores `rg`, `git grep`, non-r
 ln -s /path/to/pi-extensions/extensions/grep-r-guard.ts ~/.pi/agent/extensions/grep-r-guard.ts
 ```
 
+### output-spill
+
+Zero-schema-overhead spill-to-file guard for oversized tool results (`bash`, `bash_background`, `grep`, `fetch_content`, `get_search_content`). Registers no tools and adds no prompt tokens.
+
+- Below threshold (default `16 KB`; tune with `PI_OUTPUT_SPILL_BYTES` or disable with `PI_OUTPUT_SPILL=off`), returns immediately without allocating.
+- Above threshold, writes the full output to `/tmp/pi-output-spill/<id>.txt` (`0700` dir, `0600` file) and returns head (~2 KB) + tail (~2 KB) plus omitted/total byte & line counts and the exact path in one go so the agent can inspect with `rg` or `read({ path, offset, limit })`.
+- Never spills `read`, preserves non-text blocks (images), falls back to the original output if writing fails, and prunes spill files older than 24 h on `session_start`.
+
+#### Install
+
+```bash
+ln -s /path/to/pi-extensions/extensions/output-spill.ts ~/.pi/agent/extensions/output-spill.ts
+```
+
 ### hide-tools
 
 Deactivates the tools named in `PI_HIDE_TOOLS` (comma-separated) with `pi.setActiveTools`, at session start and before every agent turn. pi then also drops their prompt lines and refuses calls to them. Unset or empty hides nothing.
