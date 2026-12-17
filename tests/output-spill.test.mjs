@@ -425,6 +425,17 @@ test("review regressions: no dangling context-only window, small budget still sh
 	assert.ok(crlfOut.block.includes("L20: FATAL: crlf boom"));
 	assert.ok(!crlfOut.block.includes("\r"));
 
+	// 3b. Pytest custom *Error / *Exception lines (e.g. "E   emc.schema.SchemaError: ...")
+	const pytestLines = Array.from({ length: 40 }, (_, i) => `row-${i + 1}`);
+	pytestLines[19] = "E   emc.schema.SchemaError: invalid port impedance";
+	const pytestOut = extractMiddleErrorSnippets(
+		pytestLines.join("\n"),
+		pytestLines.slice(0, 5).join("\n"),
+		pytestLines.slice(-5).join("\n"),
+	);
+	assert.ok(pytestOut);
+	assert.ok(pytestOut.block.includes("L20: E   emc.schema.SchemaError: invalid port impedance"));
+
 	// 4. Low threshold (4096 B) clamps middleErrorBytes so summary stays smaller than totalBytes
 	const dir = await mkdtemp(join(tmpdir(), "pi-spill-4k-"));
 	try {
@@ -440,5 +451,58 @@ test("review regressions: no dangling context-only window, small budget still sh
 		);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("extractMiddleErrorSnippets keeps early file:line:column error and late pytest NameError within budget", () => {
+	const lines = Array.from(
+		{ length: 700 },
+		(_, i) => `log-${String(i + 1).padStart(4, "0")}: ${"ok ".repeat(16)}`,
+	);
+	lines[24] = "src/app.ts:12:5: error: Property 'foo' does not exist on type 'Bar'.";
+	lines[25] = "  at render (src/app.tsx:80:3)";
+	for (let i = 30; i < 600; i++) {
+		lines[i] = `ERROR: repeated failure ${i + 1}`;
+	}
+	lines[610] = "E   NameError: name 'missing_symbol' is not defined";
+	lines[611] = "tests/test_app.py:42: in test_something";
+
+	const text = lines.join("\n");
+	const head = lines.slice(0, 10).join("\n");
+	const tail = lines.slice(-10).join("\n");
+
+	const extracted = extractMiddleErrorSnippets(text, head, tail, DEFAULT_MIDDLE_ERROR_BYTES);
+	assert.ok(extracted);
+	assert.ok(
+		Buffer.byteLength(extracted.block, "utf8") <= DEFAULT_MIDDLE_ERROR_BYTES,
+		`middle block exceeded cap: ${Buffer.byteLength(extracted.block, "utf8")} > ${DEFAULT_MIDDLE_ERROR_BYTES}`,
+	);
+	assert.ok(extracted.totalMatches >= 572, `expected at least 572 matches, got ${extracted.totalMatches}`);
+	assert.ok(extracted.block.includes("L25: src/app.ts:12:5: error:"), "missing early file:line:column error");
+	assert.ok(extracted.block.includes("L611: E   NameError:"), "missing late pytest NameError");
+});
+
+test("extractMiddleErrorSnippets ignores source raise/except/pytest.raises and ok FAIL names", () => {
+	const nonErrorLines = [
+		"        raise ValueError(\"invalid input\")",
+		"    except ValueError as exc:",
+		"    except Exception:",
+		"    with pytest.raises(ValueError):",
+		"ok 1 - FAIL names are not failures",
+		"ok 2 - test_ok_FAIL_name",
+	];
+
+	for (const nonErrorLine of nonErrorLines) {
+		const lines = Array.from({ length: 80 }, (_, i) => `line-${i + 1}: ${"x".repeat(40)}`);
+		lines[39] = nonErrorLine;
+		const text = lines.join("\n");
+		const head = lines.slice(0, 10).join("\n");
+		const tail = lines.slice(-10).join("\n");
+
+		assert.equal(
+			extractMiddleErrorSnippets(text, head, tail, DEFAULT_MIDDLE_ERROR_BYTES),
+			undefined,
+			`unexpected excerpt for non-error line: ${nonErrorLine}`,
+		);
 	}
 });

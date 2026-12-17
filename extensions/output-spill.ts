@@ -40,6 +40,7 @@ export interface SpillOptions {
 	headBytes?: number;
 	tailBytes?: number;
 	middleErrorBytes?: number;
+	isError?: boolean;
 	spillDir?: string;
 	now?: () => number;
 }
@@ -53,16 +54,17 @@ export interface MiddleErrorExtraction {
 }
 
 const MAX_EXCERPT_LINE_BYTES = 300;
-const CONTEXT_BEFORE = 1;
-const CONTEXT_AFTER = 2;
-
-const BENIGN_ERROR_PHRASE_RE =
-	/(?:^|(?<=\s))--no-error[\w-]*|\b(?:0\s+(?:errors?|fails?|failed|failures?)|(?:errors?|fails?|failed|failures?|error_count|fail_count)\s*[:=]\s*0\b|(?:no|without)\s+errors?\b)/gi;
-
-const ERROR_ANCHOR_CS_RE =
-	/Traceback \(most recent call last\):|\b(?:Assertion|Syntax|Type|Reference|Runtime|Value|Key|Import|ModuleNotFound)Error\b|\bFAILED\b|\bFAIL(?=\s|:)|\bPANIC\b|\bpanic:|\bFATAL\b|\bfatal:|\bERROR\b|\berror\[E\d+\]|\berror TS\d+|\bSegmentation fault\b|\bnpm ERR!|\bCaused by:|\bException:/;
-
-const ERROR_ANCHOR_CI_RE = /\bexit code [1-9]\d*\b/i;
+// Prefer messages with a location or exception type over progress and status lines.
+function diagnosticKind(line: string, successful: boolean) {
+	const text = line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+	if (/^\S+:(?:\d+:){1,2} (?:fatal )?error:|^(?:.*?\(\d+,\d+\): )?error TS\d+:|^error\[E\d+\]:/.test(text)) return "compiler";
+	if (/^(?:E +)?(?:[\w.]+(?:Error|Exception)|Error|Exception):\s+\S/.test(text)) return "exception";
+	if (/^(?:fatal:|panic:|npm (?:ERR!|error) |Segmentation fault\b|Caused by:)/.test(text)) return "fatal";
+	if (/^(?:ERROR|FATAL|PANIC)[: ]/.test(text) && !/^(?:ERROR|FATAL|PANIC)[: ]+0\b/.test(text)) return "log";
+	if (successful) return;
+	if (/^(?:FAIL(?:ED)?[ :]|\S+::\S+ +(?:FAILED|ERROR)\b|Traceback \(most recent call last\):|(?:Command failed with )?exit code [1-9]\d*\b)/.test(text)
+		&& !/^FAIL(?:ED)?[: ]+0\b/.test(text)) return "status";
+}
 
 function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
@@ -114,14 +116,6 @@ function truncateUtf8WithEllipsis(text: string, maxBytes: number): string {
 	return `${truncateUtf8(text, maxBytes - 3)}...`;
 }
 
-function isErrorAnchorLine(line: string): boolean {
-	BENIGN_ERROR_PHRASE_RE.lastIndex = 0;
-	const candidate = BENIGN_ERROR_PHRASE_RE.test(line)
-		? line.replace(BENIGN_ERROR_PHRASE_RE, " ")
-		: line;
-	return ERROR_ANCHOR_CS_RE.test(candidate) || ERROR_ANCHOR_CI_RE.test(candidate);
-}
-
 /**
  * Scan the strictly omitted middle of `text` (lines strictly after `head` and strictly before `tail`)
  * for high-signal error/failure anchors and format bounded verbatim context windows with 1-based line numbers.
@@ -131,6 +125,7 @@ export function extractMiddleErrorSnippets(
 	head: string,
 	tail: string,
 	maxBytes: number = DEFAULT_MIDDLE_ERROR_BYTES,
+	successful = false,
 ): MiddleErrorExtraction | undefined {
 	if (maxBytes <= 0 || text.length === 0) return undefined;
 
@@ -139,125 +134,67 @@ export function extractMiddleErrorSnippets(
 	const middleEnd = tail.length === 0 ? lines.length : lines.length - countLines(tail);
 	if (middleStart >= middleEnd) return undefined;
 
-	// Upper bound on lines we could ever fit in maxBytes (each line needs at least "L1: \n" ~ 5 bytes).
-	const maxCandidateLines = Math.max(8, Math.ceil(maxBytes / 4));
-	const windows: Array<{ start: number; end: number }> = [];
-	const matchedIndices = new Set<number>();
+	// Bound candidates per family, so even very late exceptions survive a compiler flood.
+	const groups = new Map<string, number[]>();
 	let totalMatches = 0;
-	let budgetedLines = 0;
-
 	for (let i = middleStart; i < middleEnd; i++) {
-		const rawLine = lines[i];
-		const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-		if (!isErrorAnchorLine(cleanLine)) continue;
-
+		const kind = diagnosticKind(lines[i], successful);
+		if (!kind) continue;
 		totalMatches++;
-		if (budgetedLines >= maxCandidateLines) continue;
-
-		matchedIndices.add(i);
-		const winStart = Math.max(middleStart, i - CONTEXT_BEFORE);
-		const winEnd = Math.min(middleEnd - 1, i + CONTEXT_AFTER);
-		const prev = windows[windows.length - 1];
-		if (prev && winStart <= prev.end + 1) {
-			const added = Math.max(0, winEnd - prev.end);
-			prev.end = Math.max(prev.end, winEnd);
-			budgetedLines += added;
-		} else {
-			windows.push({ start: winStart, end: winEnd });
-			budgetedLines += winEnd - winStart + 1;
-		}
+		const group = groups.get(kind) ?? [];
+		if (group.length < 4) group.push(i);
+		groups.set(kind, group);
 	}
+	if (!totalMatches) return undefined;
 
-	if (totalMatches === 0 || windows.length === 0) return undefined;
-
-	const maxHeader = `[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${totalMatches}):`;
-	const maxHeaderBytes = Buffer.byteLength(maxHeader, "utf8");
-	let remainingBytes = maxBytes - maxHeaderBytes;
-	if (remainingBytes <= 0) return undefined;
-
-	const outLines: string[] = [];
-	let shownMatches = 0;
-	let shownLines = 0;
+	const header = (shown: number) =>
+		`[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${shown}):`;
+	let remaining = maxBytes - Buffer.byteLength(header(totalMatches));
+	const selected = new Map<number, string>();
 	let keptBytes = 0;
-
-	const formatWindow = (startIdx: number, endIdx: number, budget: number) => {
-		const winOut: string[] = [];
-		let winRemaining = budget;
-		let winMatches = 0;
-		let winKeptBytes = 0;
-		let truncated = false;
-
-		for (let i = startIdx; i <= endIdx; i++) {
-			const rawLine = lines[i];
-			const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-			const prefix = `L${i + 1}: `;
-			const prefixBytes = Buffer.byteLength(prefix, "utf8");
-			const newlineBytes = 1; // "\n" joining header/previous line to this line
-			const availForContent = winRemaining - newlineBytes - prefixBytes;
-			if (availForContent < 0 || (cleanLine.length > 0 && availForContent < 8)) {
-				truncated = true;
-				break;
-			}
-
-			const lineCap = Math.min(MAX_EXCERPT_LINE_BYTES, availForContent);
-			const content = truncateUtf8WithEllipsis(cleanLine, lineCap);
-			const formatted = `${prefix}${content}`;
-			const formattedBytes = Buffer.byteLength(formatted, "utf8");
-
-			winOut.push(formatted);
-			winRemaining -= newlineBytes + formattedBytes;
-			winKeptBytes += Buffer.byteLength(content, "utf8");
-			if (matchedIndices.has(i)) winMatches++;
-		}
-		return { winOut, winRemaining, winMatches, winKeptBytes, truncated };
-	};
-
-	for (let w = 0; w < windows.length; w++) {
-		const win = windows[w];
-		const needsSep = outLines.length > 0;
-		const sepCost = needsSep ? 4 : 0; // "\n..."
-		if (needsSep && remainingBytes <= sepCost + 12) break;
-
-		let attempt = formatWindow(win.start, win.end, remainingBytes - sepCost);
-		if (attempt.winMatches === 0 && !needsSep) {
-			// If a long CONTEXT_BEFORE line starved the very first match, retry from the match line itself.
-			let firstMatch = -1;
-			for (let i = win.start; i <= win.end; i++) {
-				if (matchedIndices.has(i)) {
-					firstMatch = i;
-					break;
-				}
-			}
-			if (firstMatch > win.start) {
-				attempt = formatWindow(firstMatch, win.end, remainingBytes);
-			}
-		}
-
-		// Never commit a partial window that contains zero error anchors (avoids dangling "..." + benign context).
-		if (attempt.winMatches === 0) break;
-
-		if (needsSep) outLines.push("...");
-		outLines.push(...attempt.winOut);
-		remainingBytes = attempt.winRemaining;
-		shownMatches += attempt.winMatches;
-		shownLines += attempt.winOut.length;
-		keptBytes += attempt.winKeptBytes;
-
-		if (attempt.truncated) break;
+	let shownMatches = 0;
+	function include(i: number) {
+		if (i < middleStart || i >= middleEnd || selected.has(i)) return;
+		const prefix = `L${i + 1}: `;
+		// Reserve a possible gap for each further line, then render in source order.
+		const overhead = (selected.size ? 5 : 1) + prefix.length;
+		const raw = lines[i].replace(/\r$/, "");
+		const cap = Math.min(MAX_EXCERPT_LINE_BYTES, remaining - overhead);
+		if (cap < 8 || (selected.size && Buffer.byteLength(raw) > cap && cap < MAX_EXCERPT_LINE_BYTES)) return;
+		const content = truncateUtf8WithEllipsis(raw, cap);
+		const bytes = Buffer.byteLength(content);
+		selected.set(i, prefix + content);
+		remaining -= overhead + bytes;
+		keptBytes += bytes;
+		if (diagnosticKind(raw, successful)) shownMatches++;
 	}
 
-	if (outLines.length === 0 || shownMatches === 0) return undefined;
-
-	const header = `[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${shownMatches}):`;
-	const block = `${header}\n${outLines.join("\n")}`;
-
-	return {
-		block,
-		totalMatches,
-		shownMatches,
-		shownLines,
-		keptBytes,
-	};
+	// Spend the budget on distinct diagnostics before adding surrounding context.
+	const order = ["compiler", "exception", "fatal", "log", "status"];
+	for (let round = 0; round < 4; round++) {
+		for (const kind of order) {
+			const i = groups.get(kind)?.[round];
+			if (i !== undefined) include(i);
+			if (successful && selected.size) break;
+		}
+		if (successful) break;
+	}
+	if (!shownMatches) return undefined;
+	if (!successful) {
+		for (const i of [...selected.keys()]) {
+			include(i - 1);
+			include(i + 1);
+			if (selected.has(i + 1)) include(i + 2);
+		}
+	}
+	const output = [header(shownMatches)];
+	let previous: number | undefined;
+	for (const i of [...selected.keys()].sort((a, b) => a - b)) {
+		if (previous !== undefined && i > previous + 1) output.push("...");
+		output.push(selected.get(i)!);
+		previous = i;
+	}
+	return { block: output.join("\n"), totalMatches, shownMatches, shownLines: selected.size, keptBytes };
 }
 
 function countLines(text: string): number {
@@ -333,7 +270,7 @@ export function spillTextIfLarge(
 		options.middleErrorBytes ?? DEFAULT_MIDDLE_ERROR_BYTES,
 		Math.max(0, Math.floor(thresholdBytes / 4)),
 	);
-	const middleErrors = extractMiddleErrorSnippets(text, head, tail, middleErrorBytes);
+	const middleErrors = extractMiddleErrorSnippets(text, head, tail, middleErrorBytes, options.isError === false);
 	const totalLines = countLines(text);
 	const keptBytes = Math.min(
 		totalBytes,
@@ -415,7 +352,7 @@ export function registerOutputSpill(pi: ExtensionAPI, options: SpillOptions = {}
 			if (totalChars * 4 <= thresholdBytes) return undefined;
 
 			const combined = textBlocks.join("\n");
-			const spilled = spillTextIfLarge(combined, event.toolCallId, { ...options, thresholdBytes });
+			const spilled = spillTextIfLarge(combined, event.toolCallId, { ...options, thresholdBytes, isError: event.isError });
 			if (!spilled) return undefined;
 
 			return {
