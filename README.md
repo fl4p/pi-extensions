@@ -330,6 +330,20 @@ The package's `ctx-*` skills (about 700 more tokens, mostly slash-command wrappe
 ln -s /path/to/pi-extensions/extensions/ctx-slim.ts ~/.pi/agent/extensions/ctx-slim.ts
 ```
 
+### grep-r-guard
+
+Non-blocking warning appended to `tool_result` when a shell tool (`bash`, `bash_background`, or shell `ctx_execute`) runs recursive `grep -r`/`-R` (`egrep`/`fgrep`/`ggrep`, `--recursive`, `--directories=recurse`), `find ... -exec grep`, or `find ... | xargs grep`.
+
+Across 10,503 local agent sessions (Claude Code, Pi, OpenCode, Codex), 100% of explicit grep timeouts (53/53) were shell `grep -r` (51) or `find -exec grep` (2) in Pi — zero timeouts occurred on `rg`, `git grep`, or dedicated grep tools. Recursive `grep` ignores `.gitignore` and chews through untracked data dumps, `node_modules/`, and build artifacts.
+
+Pure in-memory shell tokenization (~3.5 µs/call), ignores `rg`, `git grep`, non-recursive `grep`, and quoted mentions, and fires on both successful and timed-out runs.
+
+#### Install
+
+```bash
+ln -s /path/to/pi-extensions/extensions/grep-r-guard.ts ~/.pi/agent/extensions/grep-r-guard.ts
+```
+
 ### hide-tools
 
 Deactivates the tools named in `PI_HIDE_TOOLS` (comma-separated) with `pi.setActiveTools`, at session start and before every agent turn. pi then also drops their prompt lines and refuses calls to them. Unset or empty hides nothing.
