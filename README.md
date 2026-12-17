@@ -362,6 +362,23 @@ Zero-schema-overhead spill-to-file guard for oversized tool results (`bash`, `ba
 ln -s /path/to/pi-extensions/extensions/output-spill.ts ~/.pi/agent/extensions/output-spill.ts
 ```
 
+### compaction-economics
+
+Zero-schema-overhead prompt-cache rewrite-debt gate for proactive threshold compaction. Registers no tools and adds no system-prompt tokens.
+
+Borrows the cache rewrite-debt breakeven formula from NVlabs/SoL-Pi (`economics.ts`) without `update_plan` or `agent_settled` abort/resume choreography, so it never collides with `auto-continue` or `bash-background`.
+
+- On `session_before_compact`, **never** cancels `manual` (`/compact`), `overflow`, `willRetry: true`, or any compaction at/above the hard context ceiling (`contextTokens >= contextWindow - hardReserveTokens`, default `16,384` tokens).
+- Fails open on missing or malformed usage, model, or pricing metadata.
+- On proactive `threshold` compactions while comfortable headroom remains, derives the provider's `cacheWriteReadRatio` directly from `ctx.model.cost` (e.g. Anthropic `12.5x`, OpenAI `10x`, Fireworks/DeepSeek `50x`, local zero-cost / no-cache models `1x`) and cancels (`{ cancel: true }`) when prompt-cache rewrite debt (`postCompactionTokens * max(0, ratio - 1)`) cannot break even over the remaining request horizon (accounting for carried debt, subsequent-compaction margin `1.5x`, and a 2-turn post-compaction cooldown).
+- Disable with `PI_COMPACTION_ECONOMICS=off`, or tune with `PI_COMPACTION_HARD_RESERVE_TOKENS`, `PI_COMPACTION_HORIZON_REQUESTS`, and `PI_COMPACTION_CACHE_RATIO`.
+
+#### Install
+
+```bash
+ln -s /path/to/pi-extensions/extensions/compaction-economics.ts ~/.pi/agent/extensions/compaction-economics.ts
+```
+
 ### hide-tools
 
 Deactivates the tools named in `PI_HIDE_TOOLS` (comma-separated) with `pi.setActiveTools`, at session start and before every agent turn. pi then also drops their prompt lines and refuses calls to them. Unset or empty hides nothing.

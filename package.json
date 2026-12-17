@@ -25,7 +25,8 @@
       "./extensions/ctx-slim.ts",
       "./extensions/grep-r-guard.ts",
       "./extensions/hide-tools.ts",
-      "./extensions/output-spill.ts"
+      "./extensions/output-spill.ts",
+      "./extensions/compaction-economics.ts"
     ]
   },
   "keywords": [
