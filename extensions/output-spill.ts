@@ -18,6 +18,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const DEFAULT_THRESHOLD_BYTES = 16 * 1024;
+export const DEFAULT_READ_WARN_BYTES = 20 * 1024;
 export const DEFAULT_HEAD_BYTES = 2 * 1024;
 export const DEFAULT_TAIL_BYTES = 2 * 1024;
 export const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -33,6 +34,7 @@ export const SPILL_TOOLS = new Set([
 
 export interface SpillOptions {
 	thresholdBytes?: number;
+	readWarnBytes?: number;
 	headBytes?: number;
 	tailBytes?: number;
 	spillDir?: string;
@@ -166,9 +168,36 @@ export function registerOutputSpill(pi: ExtensionAPI, options: SpillOptions = {}
 
 	pi.on("tool_result", (event) => {
 		try {
-			if (!SPILL_TOOLS.has(event.toolName)) return undefined;
 			const thresholdBytes = options.thresholdBytes ?? resolveThresholdBytes();
 			if (thresholdBytes === undefined) return undefined;
+
+			// Advisory-only warning for whole-file `read` > 20 KB (never truncates/spills `read`).
+			if (event.toolName === "read") {
+				const inp = event.input as Record<string, unknown> | undefined;
+				if (inp && (inp.offset !== undefined || inp.limit !== undefined)) return undefined;
+				const readWarnBytes = options.readWarnBytes ?? DEFAULT_READ_WARN_BYTES;
+				let totalChars = 0;
+				const textBlocks: string[] = [];
+				for (const block of event.content) {
+					if (block.type === "text") {
+						textBlocks.push(block.text);
+						totalChars += block.text.length;
+					}
+				}
+				if (textBlocks.length === 0 || totalChars * 4 <= readWarnBytes) return undefined;
+				const combined = textBlocks.join("\n");
+				const totalBytes = Buffer.byteLength(combined, "utf8");
+				if (totalBytes <= readWarnBytes) return undefined;
+				const totalLines = countLines(combined);
+				const note =
+					`[output-spill] Note: whole-file \`read\` returned ${formatBytes(totalBytes)} (${totalLines} lines) into context. ` +
+					`For large files, prefer \`read({ path, offset, limit })\` or \`rg\` first.`;
+				return {
+					content: [...event.content, { type: "text" as const, text: note }],
+				};
+			}
+
+			if (!SPILL_TOOLS.has(event.toolName)) return undefined;
 
 			const textBlocks: string[] = [];
 			const otherBlocks: typeof event.content = [];

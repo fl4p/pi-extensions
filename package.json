@@ -19,6 +19,7 @@
       "./extensions/skill-reread.ts",
       "./extensions/auto-continue.ts",
       "./extensions/kb-push.ts",
+      "./extensions/local-parallelism-guard.ts",
       "./extensions/ctx-exec-timeout.ts",
       "./extensions/prompt-compact.ts",
       "./extensions/ctx-slim.ts",

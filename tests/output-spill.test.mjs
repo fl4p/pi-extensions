@@ -91,16 +91,45 @@ test("leaves small outputs untouched and spills oversized bash/grep/fetch_conten
 	}
 });
 
-test("never spills read tool (even for huge files) so agents can inspect spilled files", async () => {
+test("never spills read tool, but appends a 1-line advisory note on large whole-file reads", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "pi-spill-read-"));
 	try {
-		const { tool_result } = registerHandlers({ spillDir: dir, thresholdBytes: 4 * 1024 });
-		const big = makeLines(300);
+		const { tool_result } = registerHandlers({ spillDir: dir, thresholdBytes: 4 * 1024, readWarnBytes: 8 * 1024 });
+		const big = makeLines(300); // ~22 KB
+
+		// Whole-file read > readWarnBytes: full content preserved + advisory note appended
+		const wholeRes = tool_result({
+			toolName: "read",
+			toolCallId: "read-1",
+			input: { path: "big.ts" },
+			content: [{ type: "text", text: big }],
+			isError: false,
+		});
+		assert.ok(wholeRes);
+		assert.equal(wholeRes.content.length, 2);
+		assert.equal(wholeRes.content[0].text, big);
+		assert.match(wholeRes.content[1].text, /whole-file `read` returned/);
+		assert.match(wholeRes.content[1].text, /offset, limit/);
+
+		// Ranged read (with offset or limit): no warning
 		assert.equal(
 			tool_result({
 				toolName: "read",
-				toolCallId: "read-1",
+				toolCallId: "read-2",
+				input: { path: "big.ts", offset: 1, limit: 300 },
 				content: [{ type: "text", text: big }],
+				isError: false,
+			}),
+			undefined,
+		);
+
+		// Small whole-file read: no warning
+		assert.equal(
+			tool_result({
+				toolName: "read",
+				toolCallId: "read-3",
+				input: { path: "small.ts" },
+				content: [{ type: "text", text: "short file\n" }],
 				isError: false,
 			}),
 			undefined,
