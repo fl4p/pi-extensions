@@ -45,7 +45,20 @@ function createHarness(options = {}) {
 		for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 	};
 
+	const eventListeners = new Map();
+	const publishedEvents = [];
 	const pi = {
+		events: {
+			on(channel, handler) {
+				const entries = eventListeners.get(channel) ?? [];
+				entries.push(handler);
+				eventListeners.set(channel, entries);
+			},
+			emit(channel, data) {
+				publishedEvents.push({ channel, data });
+				for (const handler of eventListeners.get(channel) ?? []) handler(data);
+			},
+		},
 		registerTool(tool) {
 			tools.set(tool.name, tool);
 		},
@@ -77,7 +90,7 @@ function createHarness(options = {}) {
 		},
 	};
 	bashBackgroundExtension(pi, options.extension);
-	return { tools, handlers, messages, userMessages, emit, sendTimes };
+	return { tools, handlers, messages, userMessages, emit, sendTimes, publishedEvents, events: pi.events };
 }
 
 async function waitFor(predicate, timeoutMs = 2000) {
@@ -1045,6 +1058,59 @@ test("live monitor is recorded in session state for idle-reap protection and pru
 			process.kill(-mon.details.pid, "SIGKILL");
 		} catch {}
 		removeLog(statePath);
+		removeLog(mon.details.logpath);
+	}
+});
+
+test("publishes paseo:background-work snapshots and handles paseo:background-work:stop", async () => {
+	const { tools, publishedEvents, events, messages } = createHarness();
+	const bg = await tools
+		.get("bash_background")
+		.execute("bg", { command: "sleep 30", timeout: "1m", description: "pill-bg" }, undefined, undefined, {
+			cwd: process.cwd(),
+		});
+	const mon = await tools
+		.get("monitor")
+		.execute("mon", { command: "sleep 30", description: "pill-mon" }, undefined, undefined, {
+			cwd: process.cwd(),
+		});
+	try {
+		const snapshots = () =>
+			publishedEvents.filter((e) => e.channel === "paseo:background-work").map((e) => e.data.items);
+		const latest = snapshots().at(-1);
+		assert.equal(latest.length, 2);
+		assert.deepEqual(
+			latest.map((item) => ({ id: item.id, kind: item.kind, description: item.description, canStop: item.canStop })),
+			[
+				{ id: bg.details.id, kind: "shell", description: "pill-bg", canStop: true },
+				{ id: mon.details.id, kind: "shell", description: "pill-mon", canStop: true },
+			],
+		);
+
+		// Stop bg via Paseo event bus; snapshot drops bg immediately and no wake fires.
+		events.emit("paseo:background-work:stop", { id: bg.details.id });
+		await waitFor(() => !isAlive(bg.details.pid), 4000);
+		assert.deepEqual(
+			snapshots()
+				.at(-1)
+				.map((item) => item.id),
+			[mon.details.id],
+		);
+
+		events.emit("paseo:background-work:stop", { id: mon.details.id });
+		await waitFor(() => !isAlive(mon.details.pid), 4000);
+		assert.deepEqual(snapshots().at(-1), []);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.deepEqual(messages, [], "stopping via Paseo pill must not emit a wake");
+	} finally {
+		try {
+			process.kill(-bg.details.pid, "SIGKILL");
+		} catch {}
+		try {
+			process.kill(-mon.details.pid, "SIGKILL");
+		} catch {}
+		removeLog(bg.details.logpath);
+		removeLog(`${bg.details.logpath}.exit.json`);
 		removeLog(mon.details.logpath);
 	}
 });

@@ -428,6 +428,56 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		for (const sid of touchedSessions) syncPersistedState(sid);
 	}
 
+	function publishBackgroundWork(): void {
+		const items = [...jobs.values()]
+			.filter((j) => !j.done && !j.stopped)
+			.map((j) => ({
+				id: j.id,
+				kind: "shell" as const,
+				description: j.description,
+				command: j.command,
+				canStop: true,
+			}));
+		pi.events?.emit("paseo:background-work", { items });
+	}
+
+	function stopJob(id: string): Job | undefined {
+		const job = jobs.get(id);
+		if (!job) return undefined;
+		job.stopped = true;
+		if (job.pending) job.pending.length = 0;
+		job.pendingBytes = 0;
+		job.carry = "";
+		job.truncated = false;
+		for (let i = deferredWakes.length - 1; i >= 0; i--) {
+			if (deferredWakes[i]!.jobId === job.id) deferredWakes.splice(i, 1);
+		}
+		if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
+		if (job.flushTimer) clearInterval(job.flushTimer);
+		if (job.silenceHandle) clearTimeout(job.silenceHandle);
+		if (job.pollTimer) clearInterval(job.pollTimer);
+		closeLog(job);
+		jobs.delete(id);
+		pendingAckJobs.delete(id);
+		if (job.persisted) syncPersistedState(job.sessionId);
+		killTree(job);
+		if (job.exitPath) {
+			try {
+				unlinkSync(job.exitPath);
+			} catch {
+				/* not written yet or already removed */
+			}
+			scheduleLogCleanup(job.exitPath);
+		}
+		publishBackgroundWork();
+		return job;
+	}
+
+	pi.events?.on("paseo:background-work:stop", (payload: unknown) => {
+		const id = typeof payload === "object" && payload !== null ? (payload as { id?: unknown }).id : undefined;
+		if (typeof id === "string") stopJob(id);
+	});
+
 	function formatBackgroundExit(
 		description: string,
 		id: string,
@@ -849,6 +899,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		dropPendingSilenceWake(job.id);
 		closeLog(job);
 		jobs.delete(job.id);
+		publishBackgroundWork();
 		const persistedEntry =
 			job.kind === "background" && !job.stopped && job.sessionId ? toPersistedJob(job) : undefined;
 		if (persistedEntry && job.sessionId) {
@@ -976,6 +1027,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			};
 			jobs.set(id, job);
 			if (job.persisted) syncPersistedState(sessionId);
+			publishBackgroundWork();
 			job.timeoutHandle = setTimeout(() => {
 				if (job.done) return;
 				job.timedOut = true;
@@ -1094,6 +1146,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			};
 			jobs.set(id, job);
 			if (job.persisted) syncPersistedState(sessionId);
+			publishBackgroundWork();
 
 			child.stdout?.on("data", (c: Buffer) => ingest(job, c));
 			child.stderr?.on("data", (c: Buffer) => ingest(job, c));
@@ -1140,36 +1193,12 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 			id: Type.String({ description: "The job id returned by bash_background/monitor (e.g. bg-0)." }),
 		}),
 		async execute(_id, params, _signal, _onUpdate, _ctx) {
-			const job = jobs.get(params.id);
+			const job = stopJob(params.id);
 			if (!job) {
 				return {
 					content: [{ type: "text", text: `No live job with id ${params.id}.` }],
 					details: { id: params.id, stopped: false },
 				};
-			}
-			job.stopped = true;
-			if (job.pending) job.pending.length = 0;
-			job.pendingBytes = 0;
-			job.carry = "";
-			job.truncated = false;
-			for (let i = deferredWakes.length - 1; i >= 0; i--) {
-				if (deferredWakes[i]!.jobId === job.id) deferredWakes.splice(i, 1);
-			}
-			if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
-			if (job.flushTimer) clearInterval(job.flushTimer);
-			if (job.pollTimer) clearInterval(job.pollTimer);
-			closeLog(job);
-			jobs.delete(params.id);
-			pendingAckJobs.delete(params.id);
-			if (job.persisted) syncPersistedState(job.sessionId);
-			killTree(job);
-			if (job.exitPath) {
-				try {
-					unlinkSync(job.exitPath);
-				} catch {
-					/* not written yet or already removed */
-				}
-				scheduleLogCleanup(job.exitPath);
 			}
 			return {
 				content: [
@@ -1335,6 +1364,7 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		}
 
 		syncPersistedState(sessionId);
+		publishBackgroundWork();
 		if (queuedOfflineWake) armPump(50);
 	}
 
@@ -1376,5 +1406,6 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		}
 		for (const sid of prunedMonitorSessions) syncPersistedState(sid);
 		jobs.clear();
+		publishBackgroundWork();
 	});
 }
