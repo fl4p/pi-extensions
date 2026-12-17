@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import grepRGuard, { detectRecursiveGrep, WARNING_PREFIX } from "../extensions/grep-r-guard.ts";
+import grepRGuard, {
+	detectRecursiveGrep,
+	detectShellAntipatterns,
+	WARNING_PREFIX,
+} from "../extensions/grep-r-guard.ts";
 
 function registerHandler() {
 	let handler;
@@ -37,6 +41,60 @@ test("detects real timed-out grep -r/-R and find-grep commands from transcripts"
 	}
 });
 
+test("detects unbounded find and ignores bounded find (-maxdepth <= 4 or -prune)", () => {
+	const bad = [
+		'find / -name panelize_ui.py -path "*kikit*" 2>/dev/null',
+		'find /Users/fab/dev /Users/fab/Documents -name "*.kicad_pcb" -size +100k',
+		"find . -name '*.ts' | head -20",
+		"find /Users/fab/dev -maxdepth 10 -name '*.py'",
+	];
+	for (const cmd of bad) {
+		const kinds = detectShellAntipatterns(cmd).map((m) => m.kind);
+		assert.deepEqual(kinds, ["unbounded-find"], cmd);
+	}
+
+	const ok = [
+		"find /Users/fab/dev -maxdepth 3 -name '.git'",
+		"find . -maxdepth 4 -type f",
+		"find . -name node_modules -prune -o -name '*.ts' -print",
+		"fd -e ts",
+	];
+	for (const cmd of ok) {
+		assert.deepEqual(detectShellAntipatterns(cmd), [], `unexpected match for: ${cmd}`);
+	}
+});
+
+test("detects sleep polling (>= 5s) and ignores short settle sleeps (< 5s)", () => {
+	const bad = [
+		["sleep 5", 5],
+		["sleep 45; cat /tmp/job.log", 45],
+		["while true; do sleep 10; ps aux; done", 10],
+		["sleep 1m", 60],
+		["sleep 2 4", 6],
+	];
+	for (const [cmd, expectedSeconds] of bad) {
+		const matches = detectShellAntipatterns(cmd);
+		assert.equal(matches.length, 1, cmd);
+		assert.equal(matches[0].kind, "sleep-poll", cmd);
+		assert.equal(matches[0].seconds, expectedSeconds, cmd);
+	}
+
+	const ok = [
+		"sleep 0.2",
+		"sleep 1 && curl http://localhost:3000/health",
+		"sleep 4",
+		'echo "sleep 60"',
+	];
+	for (const cmd of ok) {
+		assert.deepEqual(detectShellAntipatterns(cmd), [], `unexpected match for: ${cmd}`);
+	}
+});
+
+test("reports multiple distinct antipatterns in a single command", () => {
+	const kinds = detectShellAntipatterns("sleep 15 && find . -name '*.py' && grep -rn foo src/").map((m) => m.kind);
+	assert.deepEqual(kinds, ["sleep-poll", "unbounded-find", "grep-r"]);
+});
+
 test("ignores safe commands, rg, git grep, non-recursive grep, and quoted mentions", () => {
 	const safe = [
 		'rg -n "from_api_record" lib/tax',
@@ -49,11 +107,10 @@ test("ignores safe commands, rg, git grep, non-recursive grep, and quoted mentio
 		'echo "never run grep -r on ~/dev"',
 		'rg "grep -r" ~/.pi/agent/AGENTS.md',
 		"# grep -rn foo .",
-		"find . -name '*.ts' | head -20",
 		"",
 	];
 	for (const cmd of safe) {
-		assert.equal(detectRecursiveGrep(cmd), undefined, `unexpected match for: ${cmd}`);
+		assert.deepEqual(detectShellAntipatterns(cmd), [], `unexpected match for: ${cmd}`);
 	}
 });
 
@@ -95,6 +152,23 @@ test("tool_result appends a non-blocking warning for bash, bash_background, and 
 	assert.equal(errRes.content.length, 2);
 	assert.match(errRes.content[1].text, /grep-r-guard/);
 
+	// Covers unbounded find and sleep polling
+	const findRes = handler({
+		toolName: "bash",
+		input: { command: "find ~/dev -name '*.ts'" },
+		content: [],
+		isError: false,
+	});
+	assert.match(findRes.content[0].text, /unbounded `find`/);
+
+	const sleepRes = handler({
+		toolName: "bash",
+		input: { command: "sleep 30; cat /tmp/out.log" },
+		content: [],
+		isError: false,
+	});
+	assert.match(sleepRes.content[0].text, /bash_background/);
+
 	// Covers bash_background and shell ctx_execute, ignores python ctx_execute and non-bash tools
 	assert.ok(
 		handler({
@@ -130,12 +204,13 @@ test("tool_result appends a non-blocking warning for bash, bash_background, and 
 		}),
 		undefined,
 	);
-	// Missing/bad input never throws
 	assert.equal(handler({ toolName: "bash", input: undefined, content: [], isError: false }), undefined);
 });
 
 test("loads cleanly through an external symlink (pi install path)", async () => {
-	const { loadExtensions } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js");
+	const { loadExtensions } = await import(
+		"../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js"
+	);
 	const dir = await mkdtemp(join(tmpdir(), "pi-grep-r-guard-"));
 	try {
 		const installed = join(dir, "grep-r-guard.ts");

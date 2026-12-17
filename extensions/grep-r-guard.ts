@@ -1,10 +1,9 @@
 /**
- * grep-r-guard — warn when a shell tool call runs recursive `grep -r`/`-R` or `find ... grep`.
- *
- * Across 10,503 local agent sessions (Claude Code, Pi, OpenCode, Codex), 100% of explicit grep
- * timeouts (53/53) were shell `grep -r`/`-R` (51) or `find -exec grep` (2) in Pi — zero timeouts
- * occurred on `rg`, `git grep`, or dedicated grep tools. Recursive `grep` ignores `.gitignore`
- * and scans untracked data dumps, `node_modules/`, and build outputs until the 2m timeout kills it.
+ * grep-r-guard — warn on slow/wasteful shell patterns in pi tool calls:
+ *   1. Recursive `grep -r`/`-R` (`egrep`/`fgrep`/`ggrep`, `--recursive`, `-d recurse`)
+ *      and `find ... -exec grep` / `find ... | xargs grep`
+ *   2. Unbounded `find` (no `-maxdepth` / `-prune`) — ignores `.gitignore`
+ *   3. `sleep` polling (`>= 5s`) — wastes wall-clock time and turns
  *
  * Non-blocking: appends a short warning to `tool_result` content so the model sees it on both
  * successful and timed-out runs. Pure in-memory shell tokenization (no subprocesses).
@@ -14,27 +13,58 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const SHELL_LANGS = new Set(["shell", "bash", "sh", "zsh"]);
 const GREP_VERBS = new Set(["grep", "egrep", "fgrep", "ggrep"]);
 const WRAPPER_VERBS = new Set(["command", "env", "nohup", "sudo", "time", "nice", "builtin"]);
+const SHELL_PREFIX_KEYWORDS = new Set(["!", "if", "then", "else", "elif", "do", "while", "until"]);
 const GREP_OPTS_WITH_ARG = new Set(["e", "f", "m", "A", "B", "C", "D", "d"]);
 const XARGS_OPTS_WITH_ARG = new Set(["I", "J", "L", "n", "P", "R", "S", "s", "d", "E", "a"]);
 
-export interface RecursiveGrepMatch {
-	kind: "grep-r" | "find-exec-grep" | "find-xargs-grep";
+export const SLEEP_WARN_SECONDS = 5;
+export const FIND_BOUNDED_MAXDEPTH = 4;
+
+export type ShellAntipatternKind =
+	| "grep-r"
+	| "find-exec-grep"
+	| "find-xargs-grep"
+	| "unbounded-find"
+	| "sleep-poll";
+
+export interface ShellAntipatternMatch {
+	kind: ShellAntipatternKind;
 	verb: string;
+	seconds?: number;
 }
+
+export type RecursiveGrepMatch = ShellAntipatternMatch;
 
 export const WARNING_PREFIX = "[grep-r-guard] Warning:";
 
-export function warningMessage(match: RecursiveGrepMatch): string {
-	const what =
-		match.kind === "grep-r"
-			? `recursive shell \`${match.verb} -r/-R\``
-			: match.kind === "find-exec-grep"
-				? "`find ... -exec grep`"
-				: "`find ... | xargs grep`";
-	return (
-		`${WARNING_PREFIX} ${what} ignores \`.gitignore\` and can time out on untracked data, ` +
-		`\`node_modules/\`, or build artifacts. Prefer the \`grep\` tool, \`rg\`, or \`git grep\`.`
-	);
+export function warningMessage(match: ShellAntipatternMatch): string {
+	switch (match.kind) {
+		case "grep-r":
+			return (
+				`${WARNING_PREFIX} recursive shell \`${match.verb} -r/-R\` ignores \`.gitignore\` and can time out on untracked data, ` +
+				`\`node_modules/\`, or build artifacts. Prefer the \`grep\` tool, \`rg\`, or \`git grep\`.`
+			);
+		case "find-exec-grep":
+			return (
+				`${WARNING_PREFIX} \`find ... -exec grep\` ignores \`.gitignore\` and can time out on untracked data, ` +
+				`\`node_modules/\`, or build artifacts. Prefer the \`grep\` tool, \`rg\`, or \`git grep\`.`
+			);
+		case "find-xargs-grep":
+			return (
+				`${WARNING_PREFIX} \`find ... | xargs grep\` ignores \`.gitignore\` and can time out on untracked data, ` +
+				`\`node_modules/\`, or build artifacts. Prefer the \`grep\` tool, \`rg\`, or \`git grep\`.`
+			);
+		case "unbounded-find":
+			return (
+				`${WARNING_PREFIX} unbounded \`find\` (without \`-maxdepth <= ${FIND_BOUNDED_MAXDEPTH}\` or \`-prune\`) ignores \`.gitignore\` ` +
+				`and can walk \`node_modules/\`, \`.git/\`, or large data dirs. Prefer \`fd\`, the \`find\` tool, or add \`-maxdepth\`/\`-prune\`.`
+			);
+		case "sleep-poll":
+			return (
+				`${WARNING_PREFIX} shell \`sleep\` polling (${match.seconds}s) wastes wall-clock time and turns. ` +
+				`For long-running jobs, use \`bash_background\` (wakes on exit) or \`monitor\` (wakes on output).`
+			);
+	}
 }
 
 interface Token {
@@ -78,7 +108,18 @@ function tokenizeShell(command: string): Token[] {
 		let quoted = false;
 		while (i < n) {
 			const c = command[i];
-			if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&" || c === "(" || c === ")" || c === "`") {
+			if (
+				c === " " ||
+				c === "\t" ||
+				c === "\r" ||
+				c === "\n" ||
+				c === ";" ||
+				c === "|" ||
+				c === "&" ||
+				c === "(" ||
+				c === ")" ||
+				c === "`"
+			) {
 				break;
 			}
 			if (c === "\\" && i + 1 < n) {
@@ -132,6 +173,10 @@ function unwrapCommand(tokens: Token[]): Token[] {
 	let idx = 0;
 	while (idx < tokens.length) {
 		const t = tokens[idx];
+		if (!t.quoted && SHELL_PREFIX_KEYWORDS.has(t.text)) {
+			idx++;
+			continue;
+		}
 		if (isEnvAssignment(t)) {
 			idx++;
 			continue;
@@ -139,7 +184,6 @@ function unwrapCommand(tokens: Token[]): Token[] {
 		const base = basename(t.text);
 		if (WRAPPER_VERBS.has(base)) {
 			idx++;
-			// Skip wrapper flags (e.g. `env -i`, `nice -n 10`, `sudo -u user`)
 			while (idx < tokens.length && !tokens[idx].quoted && tokens[idx].text.startsWith("-")) {
 				const flag = tokens[idx].text;
 				idx++;
@@ -154,7 +198,6 @@ function unwrapCommand(tokens: Token[]): Token[] {
 				idx++;
 				if ((flag === "-s" || flag === "-k") && idx < tokens.length) idx++;
 			}
-			// Skip duration argument
 			if (idx < tokens.length) idx++;
 			continue;
 		}
@@ -195,7 +238,6 @@ function hasRecursiveGrepFlag(args: Token[]): boolean {
 			continue;
 		}
 
-		// Short option cluster, e.g. -rn, -Irl, -efoo-r, -drecurse
 		const cluster = t.text.slice(1);
 		for (let j = 0; j < cluster.length; j++) {
 			const c = cluster[j];
@@ -219,6 +261,21 @@ function isFindExecGrep(args: Token[]): boolean {
 		if (args[i].text === "-exec" || args[i].text === "-execdir") {
 			const cmd = args[i + 1];
 			if (cmd && GREP_VERBS.has(basename(cmd.text))) return true;
+		}
+	}
+	return false;
+}
+
+function isBoundedFind(args: Token[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const text = args[i].text;
+		if (text === "-prune") return true;
+		if (text === "-maxdepth") {
+			const raw = args[i + 1]?.text;
+			if (raw !== undefined && /^[0-9]+$/.test(raw)) {
+				const depth = Number(raw);
+				if (depth <= FIND_BOUNDED_MAXDEPTH) return true;
+			}
 		}
 	}
 	return false;
@@ -261,11 +318,34 @@ function isXargsGrep(args: Token[]): boolean {
 	return Boolean(target && GREP_VERBS.has(basename(target.text)));
 }
 
-export function detectRecursiveGrep(command: string): RecursiveGrepMatch | undefined {
-	if (!command || command.trim() === "") return undefined;
+const SLEEP_UNIT_SECONDS: Record<string, number> = {
+	"": 1,
+	s: 1,
+	m: 60,
+	h: 3600,
+	d: 86400,
+};
+
+function parseSleepSeconds(args: Token[]): number | undefined {
+	let total = 0;
+	let parsedAny = false;
+	for (const t of args) {
+		if (t.text.startsWith("-")) continue;
+		const m = /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)([smhd])?$/.exec(t.text);
+		if (!m) continue;
+		const val = Number(m[1]) * SLEEP_UNIT_SECONDS[m[2] ?? ""];
+		if (Number.isFinite(val) && val > 0) {
+			total += val;
+			parsedAny = true;
+		}
+	}
+	return parsedAny ? total : undefined;
+}
+
+export function detectShellAntipatterns(command: string): ShellAntipatternMatch[] {
+	if (!command || command.trim() === "") return [];
 	const tokens = tokenizeShell(command);
 
-	// Split into command-list segments (`;`, `&&`, `||`, `\n`, `(`, `)`, `` ` ``), preserving `|` pipelines.
 	const pipelines: Token[][][] = [];
 	let currentPipeline: Token[][] = [];
 	let currentCmd: Token[] = [];
@@ -297,7 +377,17 @@ export function detectRecursiveGrep(command: string): RecursiveGrepMatch | undef
 	}
 	flushPipeline();
 
+	const matches: ShellAntipatternMatch[] = [];
+	const seenKinds = new Set<ShellAntipatternKind>();
+	const record = (match: ShellAntipatternMatch) => {
+		if (!seenKinds.has(match.kind)) {
+			seenKinds.add(match.kind);
+			matches.push(match);
+		}
+	};
+
 	for (const pipeline of pipelines) {
+		let pendingUnboundedFind = false;
 		let sawFind = false;
 		for (const rawCmd of pipeline) {
 			const cmd = unwrapCommand(rawCmd);
@@ -307,22 +397,42 @@ export function detectRecursiveGrep(command: string): RecursiveGrepMatch | undef
 
 			if (verb === "git") continue;
 			if (GREP_VERBS.has(verb) && hasRecursiveGrepFlag(args)) {
-				return { kind: "grep-r", verb };
+				record({ kind: "grep-r", verb });
+				continue;
 			}
 			if (verb === "find") {
 				if (isFindExecGrep(args)) {
-					return { kind: "find-exec-grep", verb: "find" };
+					record({ kind: "find-exec-grep", verb: "find" });
+				} else {
+					sawFind = true;
+					if (!isBoundedFind(args)) pendingUnboundedFind = true;
 				}
-				sawFind = true;
 				continue;
 			}
 			if (sawFind && verb === "xargs" && isXargsGrep(args)) {
-				return { kind: "find-xargs-grep", verb: "xargs" };
+				record({ kind: "find-xargs-grep", verb: "xargs" });
+				pendingUnboundedFind = false;
+				continue;
 			}
+			if (verb === "sleep") {
+				const seconds = parseSleepSeconds(args);
+				if (seconds !== undefined && seconds >= SLEEP_WARN_SECONDS) {
+					record({ kind: "sleep-poll", verb: "sleep", seconds });
+				}
+			}
+		}
+		if (pendingUnboundedFind) {
+			record({ kind: "unbounded-find", verb: "find" });
 		}
 	}
 
-	return undefined;
+	return matches;
+}
+
+export function detectRecursiveGrep(command: string): RecursiveGrepMatch | undefined {
+	return detectShellAntipatterns(command).find(
+		(m) => m.kind === "grep-r" || m.kind === "find-exec-grep" || m.kind === "find-xargs-grep",
+	);
 }
 
 function commandOf(toolName: string, input: Record<string, unknown> | undefined): string | undefined {
@@ -342,10 +452,10 @@ export default function grepRGuard(pi: ExtensionAPI) {
 		try {
 			const command = commandOf(event.toolName, event.input as Record<string, unknown> | undefined);
 			if (!command) return undefined;
-			const match = detectRecursiveGrep(command);
-			if (!match) return undefined;
+			const matches = detectShellAntipatterns(command);
+			if (matches.length === 0) return undefined;
 			return {
-				content: [...event.content, { type: "text" as const, text: warningMessage(match) }],
+				content: [...event.content, { type: "text" as const, text: matches.map(warningMessage).join("\n") }],
 			};
 		} catch {
 			return undefined;

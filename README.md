@@ -332,11 +332,15 @@ ln -s /path/to/pi-extensions/extensions/ctx-slim.ts ~/.pi/agent/extensions/ctx-s
 
 ### grep-r-guard
 
-Non-blocking warning appended to `tool_result` when a shell tool (`bash`, `bash_background`, or shell `ctx_execute`) runs recursive `grep -r`/`-R` (`egrep`/`fgrep`/`ggrep`, `--recursive`, `--directories=recurse`), `find ... -exec grep`, or `find ... | xargs grep`.
+Non-blocking warning appended to `tool_result` when a shell tool (`bash`, `bash_background`, or shell `ctx_execute`) runs slow/wasteful patterns:
 
-Across 10,503 local agent sessions (Claude Code, Pi, OpenCode, Codex), 100% of explicit grep timeouts (53/53) were shell `grep -r` (51) or `find -exec grep` (2) in Pi — zero timeouts occurred on `rg`, `git grep`, or dedicated grep tools. Recursive `grep` ignores `.gitignore` and chews through untracked data dumps, `node_modules/`, and build artifacts.
+- **Recursive shell grep** (`grep -r`/`-R`, `egrep`/`fgrep`/`ggrep`, `--recursive`, `-d recurse`, `find ... -exec grep`, `find ... | xargs grep`) — ignores `.gitignore`; suggests the `grep` tool, `rg`, or `git grep`.
+- **Unbounded `find`** (without `-maxdepth <= 4` or `-prune`) — ignores `.gitignore`; suggests `fd`, the `find` tool, or `-maxdepth`/`-prune`.
+- **`sleep` polling** (`>= 5s`) — wastes wall-clock time and turns; suggests `bash_background` or `monitor`.
 
-Pure in-memory shell tokenization (~3.5 µs/call), ignores `rg`, `git grep`, non-recursive `grep`, and quoted mentions, and fires on both successful and timed-out runs.
+Across 10,503 local agent sessions (Claude Code, Pi, OpenCode, Codex), 100% of explicit grep timeouts (53/53) were shell `grep -r` (51) or `find -exec grep` (2) in Pi — zero timeouts occurred on `rg`, `git grep`, or dedicated grep tools.
+
+Pure in-memory shell tokenization (~4 µs/call), ignores `rg`, `git grep`, non-recursive `grep`, bounded `find`, short settle sleeps (`< 5s`), and quoted mentions, and fires on both successful and timed-out runs.
 
 #### Install
 
