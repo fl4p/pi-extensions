@@ -98,7 +98,13 @@ export interface CompactionEconomicsInput {
 	readonly requestsSinceLastCompaction: number | null;
 	readonly carriedDebtTokens: number;
 	readonly cacheDebtRepaymentTokens: number;
+	/** Cache write-to-read cost ratio for the post-compaction pricing tier. */
 	readonly cacheWriteReadRatio: number | null;
+	/**
+	 * Ratio of pre-compaction cacheRead rate to post-compaction cacheRead rate.
+	 * Defaults to 1 when omitted (same tier / non-tiered model).
+	 */
+	readonly preToPostCacheReadRatio?: number | null;
 	readonly economics?: CompactionEconomicsConfig;
 }
 
@@ -109,11 +115,14 @@ export interface CompactionEconomicsDecision {
 	readonly archiveTokens: number;
 	readonly memoTokens: number;
 	readonly savingTokens: number;
+	/** Per-request read saving in post-compaction cache-read-equivalent tokens. */
+	readonly effectiveSavingTokens: number;
 	readonly postCompactionTokens: number;
 	readonly contextTokens: number;
 	readonly contextWindowTokens: number | null;
 	readonly windowProtection: boolean;
 	readonly cacheWriteReadRatio: number | null;
+	readonly preToPostCacheReadRatio: number | null;
 	readonly incrementalCacheCostRatio: number | null;
 	readonly newDebtTokens: number;
 	readonly breakevenRequests: number | null;
@@ -182,26 +191,17 @@ export function resolveEconomicsConfig(
 	};
 }
 
-/**
- * Derive the prompt-cache rewrite-to-read cost ratio from a Pi model's pricing table.
- *
- * - Anthropic (`cacheWrite: 12.5, cacheRead: 1`) -> 12.5
- * - OpenAI (`input: 5, cacheWrite: 0, cacheRead: 0.5`) -> 10 (cache miss billed at input)
- * - Fireworks / DeepSeek (`input: 0.3, cacheWrite: 0, cacheRead: 0.006`) -> 50
- * - Local zero-cost / no-cache models (`cacheRead: 0`) -> 1 (zero rewrite penalty)
- * - Missing or malformed pricing -> null (unevaluable; caller fails open)
- */
-export function resolveCacheWriteReadRatio(
+export interface TieredCacheEconomicsPricing {
+	/** Post-compaction cache write-to-read ratio (used for rewrite debt). */
+	readonly cacheWriteReadRatio: number | null;
+	/** Ratio of pre-compaction cacheRead rate to post-compaction cacheRead rate (1 when same tier). */
+	readonly preToPostCacheReadRatio: number | null;
+}
+
+function resolveModelCostRates(
 	model: ModelLike | undefined,
 	contextTokens?: number,
-	env: NodeJS.ProcessEnv = process.env,
-): number | null {
-	const rawOverride = env.PI_COMPACTION_CACHE_RATIO;
-	if (rawOverride !== undefined && rawOverride.trim() !== "") {
-		const parsed = Number(rawOverride);
-		if (isFinitePositive(parsed)) return parsed;
-	}
-
+): ModelCostRatesLike | null {
 	const cost = model?.cost;
 	if (!cost || typeof cost !== "object") return null;
 
@@ -230,6 +230,32 @@ export function resolveCacheWriteReadRatio(
 		return null;
 	}
 
+	return active;
+}
+
+/**
+ * Derive the prompt-cache rewrite-to-read cost ratio from a Pi model's pricing table.
+ *
+ * - Anthropic (`cacheWrite: 12.5, cacheRead: 1`) -> 12.5
+ * - OpenAI (`input: 5, cacheWrite: 0, cacheRead: 0.5`) -> 10 (cache miss billed at input)
+ * - Fireworks / DeepSeek (`input: 0.3, cacheWrite: 0, cacheRead: 0.006`) -> 50
+ * - Local zero-cost / no-cache models (`cacheRead: 0`) -> 1 (zero rewrite penalty)
+ * - Missing or malformed pricing -> null (unevaluable; caller fails open)
+ */
+export function resolveCacheWriteReadRatio(
+	model: ModelLike | undefined,
+	contextTokens?: number,
+	env: NodeJS.ProcessEnv = process.env,
+): number | null {
+	const rawOverride = env.PI_COMPACTION_CACHE_RATIO;
+	if (rawOverride !== undefined && rawOverride.trim() !== "") {
+		const parsed = Number(rawOverride);
+		if (isFinitePositive(parsed)) return parsed;
+	}
+
+	const active = resolveModelCostRates(model, contextTokens);
+	if (!active) return null;
+
 	// No cache discount (either zero-cost local model or a paid provider without prompt caching):
 	// rewriting the prefix costs no more than reading it.
 	if (active.cacheRead === 0) {
@@ -246,6 +272,53 @@ export function resolveCacheWriteReadRatio(
 }
 
 /**
+ * Resolve pre-compaction and post-compaction pricing tiers separately so crossing
+ * a tier boundary (e.g. 250k -> 100k) prices the post-compaction rewrite at the
+ * post-compaction tier and captures the per-request cacheRead rate drop.
+ */
+export function resolveTieredCachePricing(
+	model: ModelLike | undefined,
+	preContextTokens: number,
+	postContextTokens: number,
+	env: NodeJS.ProcessEnv = process.env,
+): TieredCacheEconomicsPricing {
+	const rawOverride = env.PI_COMPACTION_CACHE_RATIO;
+	if (rawOverride !== undefined && rawOverride.trim() !== "") {
+		const parsed = Number(rawOverride);
+		if (isFinitePositive(parsed)) {
+			return { cacheWriteReadRatio: parsed, preToPostCacheReadRatio: 1 };
+		}
+	}
+
+	const preRates = resolveModelCostRates(model, preContextTokens);
+	const postRates = resolveModelCostRates(model, postContextTokens);
+	if (!preRates || !postRates) {
+		return { cacheWriteReadRatio: null, preToPostCacheReadRatio: null };
+	}
+
+	if (postRates.cacheRead === 0) {
+		if (preRates.cacheRead === 0) {
+			return { cacheWriteReadRatio: 1, preToPostCacheReadRatio: 1 };
+		}
+		const effectivePostWrite = postRates.cacheWrite > 0 ? postRates.cacheWrite : postRates.input;
+		return {
+			cacheWriteReadRatio: effectivePostWrite > 0 ? 1 + effectivePostWrite / preRates.cacheRead : 1,
+			preToPostCacheReadRatio: 1,
+		};
+	}
+
+	const effectivePostWrite = postRates.cacheWrite > 0 ? postRates.cacheWrite : postRates.input;
+	if (effectivePostWrite <= 0) {
+		return { cacheWriteReadRatio: null, preToPostCacheReadRatio: null };
+	}
+
+	return {
+		cacheWriteReadRatio: effectivePostWrite / postRates.cacheRead,
+		preToPostCacheReadRatio: preRates.cacheRead / postRates.cacheRead,
+	};
+}
+
+/**
  * Conservative chars/4 token estimator matching Pi's built-in `estimateTokens`
  * without importing runtime code from `@earendil-works/pi-coding-agent`.
  */
@@ -254,6 +327,14 @@ export function estimateMessageTokens(message: unknown): number {
 	const msg = message as Record<string, unknown>;
 	let chars = 0;
 	let extraTokens = 0;
+
+	if (msg.role === "bashExecution") {
+		// Matches Pi's estimateTokens: `!!` output is excluded from LLM context.
+		if (msg.excludeFromContext) return 0;
+		if (typeof msg.command === "string") chars += msg.command.length;
+		if (typeof msg.output === "string") chars += msg.output.length;
+		return Math.ceil(chars / 4);
+	}
 
 	const content = msg.content;
 	if (typeof content === "string") {
@@ -335,9 +416,11 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 			allow: true,
 			reason: "unevaluable_input",
 			savingTokens: 0,
+			effectiveSavingTokens: 0,
 			postCompactionTokens: 0,
 			windowProtection: false,
 			cacheWriteReadRatio: input.cacheWriteReadRatio,
+			preToPostCacheReadRatio: input.preToPostCacheReadRatio ?? 1,
 			incrementalCacheCostRatio: null,
 			newDebtTokens: 0,
 			breakevenRequests: null,
@@ -350,7 +433,31 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 
 	const savingTokens = input.archiveTokens - memoTokens;
 	const postCompactionTokens = Math.max(0, input.writeTokens - Math.max(0, savingTokens));
-	const windowProtection = input.contextTokens >= input.contextWindowTokens - economics.hardReserveTokens;
+	const remainingHeadroom = input.contextWindowTokens - input.contextTokens;
+
+	const avgInc = input.averageContextTokenIncrement ?? null;
+	const effectiveAvgInc = avgInc !== null && isFinitePositive(avgInc) ? avgInc : null;
+	const windowRequestUpperBound =
+		effectiveAvgInc !== null ? Math.max(0, Math.floor(remainingHeadroom / effectiveAvgInc)) : null;
+
+	// Window protection triggers whenever we are within the hard reserve OR the remaining
+	// headroom cannot fit the next request's expected growth plus the hard reserve (which
+	// also covers windowRequestUpperBound === 0, where 0 more requests fit in the window).
+	const windowProtection =
+		remainingHeadroom <= economics.hardReserveTokens ||
+		(effectiveAvgInc !== null && remainingHeadroom <= effectiveAvgInc + economics.hardReserveTokens);
+
+	const preToPostCacheReadRatio =
+		input.preToPostCacheReadRatio === undefined || input.preToPostCacheReadRatio === null
+			? 1
+			: isFiniteNonNegative(input.preToPostCacheReadRatio)
+				? input.preToPostCacheReadRatio
+				: null;
+
+	const effectiveSavingTokens =
+		preToPostCacheReadRatio === null || preToPostCacheReadRatio === 1
+			? savingTokens
+			: input.writeTokens * preToPostCacheReadRatio - postCompactionTokens;
 
 	const incrementalCacheCostRatio =
 		input.cacheWriteReadRatio !== null && isFinitePositive(input.cacheWriteReadRatio)
@@ -359,17 +466,11 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 	const newDebtTokens =
 		incrementalCacheCostRatio === null ? 0 : postCompactionTokens * incrementalCacheCostRatio;
 	const breakevenRequests =
-		savingTokens > 0 && incrementalCacheCostRatio !== null ? newDebtTokens / savingTokens : null;
-	const combinedRepaymentTokens = input.cacheDebtRepaymentTokens + savingTokens;
+		effectiveSavingTokens > 0 && incrementalCacheCostRatio !== null ? newDebtTokens / effectiveSavingTokens : null;
+	const combinedRepaymentTokens = input.cacheDebtRepaymentTokens + effectiveSavingTokens;
 	const combinedBreakevenRequests =
-		savingTokens > 0 && incrementalCacheCostRatio !== null && combinedRepaymentTokens > 0
+		effectiveSavingTokens > 0 && incrementalCacheCostRatio !== null && combinedRepaymentTokens > 0
 			? (input.carriedDebtTokens + newDebtTokens) / combinedRepaymentTokens
-			: null;
-
-	const avgInc = input.averageContextTokenIncrement ?? null;
-	const windowRequestUpperBound =
-		avgInc !== null && isFinitePositive(avgInc)
-			? Math.max(0, Math.floor((input.contextWindowTokens - input.contextTokens) / avgInc))
 			: null;
 
 	const rawHorizon =
@@ -399,9 +500,11 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 		allow,
 		reason,
 		savingTokens,
+		effectiveSavingTokens,
 		postCompactionTokens,
 		windowProtection,
 		cacheWriteReadRatio: input.cacheWriteReadRatio,
+		preToPostCacheReadRatio,
 		incrementalCacheCostRatio,
 		newDebtTokens,
 		breakevenRequests,
@@ -411,21 +514,22 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 		effectiveHorizonRequests,
 	});
 
-	// Window protection is absolute: near the hard context ceiling, NEVER cancel compaction.
+	// Window protection is absolute: near the hard context ceiling or when 0 more requests
+	// fit in the remaining window, NEVER cancel compaction.
 	if (windowProtection) {
 		return makeDecision(true, "window_protection");
 	}
 
 	// Missing/unevaluable cache pricing or horizon fails open so we never block blindly.
-	if (incrementalCacheCostRatio === null) {
+	if (incrementalCacheCostRatio === null || preToPostCacheReadRatio === null) {
 		return makeDecision(true, "cache_ratio_unavailable");
 	}
 	if (expectedRemainingRequests === null || effectiveHorizonRequests === null) {
 		return makeDecision(true, "unevaluable_input");
 	}
 
-	// If compaction would not actually shrink context while we still have headroom, defer.
-	if (savingTokens <= 0) {
+	// If compaction would not actually save read cost while we still have headroom, defer.
+	if (effectiveSavingTokens <= 0) {
 		return makeDecision(false, "non_positive_saving");
 	}
 
@@ -470,13 +574,21 @@ export function evaluateCompactionEconomics(input: CompactionEconomicsInput): Co
 function extractContextTokensFromUsage(usage: unknown): number | null {
 	if (!usage || typeof usage !== "object") return null;
 	const u = usage as Record<string, unknown>;
-	if (isFinitePositive(u.totalTokens)) return u.totalTokens;
+	const hasComponentFields =
+		typeof u.input === "number" ||
+		typeof u.output === "number" ||
+		typeof u.cacheRead === "number" ||
+		typeof u.cacheWrite === "number";
 	const input = isFiniteNonNegative(u.input) ? u.input : 0;
 	const output = isFiniteNonNegative(u.output) ? u.output : 0;
 	const cacheRead = isFiniteNonNegative(u.cacheRead) ? u.cacheRead : 0;
 	const cacheWrite = isFiniteNonNegative(u.cacheWrite) ? u.cacheWrite : 0;
-	const sum = input + output + cacheRead + cacheWrite;
-	return sum > 0 ? sum : null;
+	const componentSum = input + output + cacheRead + cacheWrite;
+	if (hasComponentFields) {
+		if (componentSum <= 0) return null;
+		return isFinitePositive(u.totalTokens) ? u.totalTokens : componentSum;
+	}
+	return isFinitePositive(u.totalTokens) ? u.totalTokens : null;
 }
 
 function seedStateFromBranch(ctx: ExtensionContext): {
@@ -495,11 +607,16 @@ function seedStateFromBranch(ctx: ExtensionContext): {
 
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;
-		const e = entry as { type?: string; message?: { role?: string } };
+		const e = entry as { type?: string; message?: { role?: string; usage?: unknown } };
 		if (e.type === "compaction") {
 			priorCompactionCount += 1;
 			requestsSinceLastCompaction = 0;
-		} else if (e.type === "message" && e.message?.role === "assistant" && requestsSinceLastCompaction !== null) {
+		} else if (
+			e.type === "message" &&
+			e.message?.role === "assistant" &&
+			requestsSinceLastCompaction !== null &&
+			extractContextTokensFromUsage(e.message.usage) !== null
+		) {
 			requestsSinceLastCompaction += 1;
 		}
 	}
@@ -550,8 +667,13 @@ export default function compactionEconomics(pi: ExtensionAPI, options?: Compacti
 	});
 
 	pi.on("turn_end", (event) => {
-		const msg = (event as { message?: { role?: string; usage?: unknown } }).message;
+		const msg = (event as { message?: { role?: string; usage?: unknown; stopReason?: unknown } }).message;
 		if (!msg || msg.role !== "assistant") return;
+
+		// Only credit debt repayment and cooldown when the turn had actual billed usage
+		// (positive token usage, never zero-usage error/aborted turns).
+		const tokens = extractContextTokensFromUsage(msg.usage);
+		if (tokens === null) return;
 
 		if (requestsSinceLastCompaction !== null) {
 			requestsSinceLastCompaction += 1;
@@ -560,16 +682,13 @@ export default function compactionEconomics(pi: ExtensionAPI, options?: Compacti
 			carriedDebtTokens = Math.max(0, carriedDebtTokens - cacheDebtRepaymentTokens);
 		}
 
-		const tokens = extractContextTokensFromUsage(msg.usage);
-		if (tokens !== null) {
-			if (lastObservedContextTokens !== null && tokens > lastObservedContextTokens) {
-				positiveIncrements.push(tokens - lastObservedContextTokens);
-				if (positiveIncrements.length > MAX_INCREMENT_SAMPLES) {
-					positiveIncrements.shift();
-				}
+		if (lastObservedContextTokens !== null && tokens > lastObservedContextTokens) {
+			positiveIncrements.push(tokens - lastObservedContextTokens);
+			if (positiveIncrements.length > MAX_INCREMENT_SAMPLES) {
+				positiveIncrements.shift();
 			}
-			lastObservedContextTokens = tokens;
 		}
+		lastObservedContextTokens = tokens;
 	});
 
 	pi.on("session_compact", () => {
@@ -610,11 +729,20 @@ export default function compactionEconomics(pi: ExtensionAPI, options?: Compacti
 
 			const model = ctx.model as ModelLike | undefined;
 			const contextWindowTokens = isFinitePositive(model?.contextWindow) ? model.contextWindow : null;
-			const cacheWriteReadRatio = resolveCacheWriteReadRatio(model, prep.tokensBefore, env);
 
 			const rawArchiveTokens =
 				estimateMessagesTokens(prep.messagesToSummarize) + estimateMessagesTokens(prep.turnPrefixMessages);
 			const archiveTokens = Math.min(prep.tokensBefore, rawArchiveTokens);
+			const estimatedPostCompactionTokens = Math.max(
+				0,
+				prep.tokensBefore - Math.max(0, archiveTokens - economics.memoTokens),
+			);
+			const { cacheWriteReadRatio, preToPostCacheReadRatio } = resolveTieredCachePricing(
+				model,
+				prep.tokensBefore,
+				estimatedPostCompactionTokens,
+				env,
+			);
 
 			const decision = evaluateCompactionEconomics({
 				writeTokens: prep.tokensBefore,
@@ -629,6 +757,7 @@ export default function compactionEconomics(pi: ExtensionAPI, options?: Compacti
 				carriedDebtTokens,
 				cacheDebtRepaymentTokens,
 				cacheWriteReadRatio,
+				preToPostCacheReadRatio,
 				economics,
 			});
 
@@ -641,7 +770,7 @@ export default function compactionEconomics(pi: ExtensionAPI, options?: Compacti
 
 			pendingDebt = {
 				newDebtTokens: decision.newDebtTokens,
-				savingTokens: Math.max(0, decision.savingTokens),
+				savingTokens: Math.max(0, decision.effectiveSavingTokens),
 			};
 			return undefined;
 		} catch {

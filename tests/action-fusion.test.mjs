@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { executeGuardedThenRun, registerActionFusion } from "../extensions/action-fusion.ts";
+import {
+	executeGuardedThenRun,
+	prepareEditArguments,
+	registerActionFusion,
+} from "../extensions/action-fusion.ts";
 
 function createTools(deps) {
 	const tools = {};
@@ -193,5 +197,101 @@ test("loads cleanly through an external symlink (pi install path)", async () => 
 		assert.equal(result.extensions.length, 1);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("#1 & #2: delegates to ctx.executeTool('bash') and preserves isError=true as [then_run:failed] or [then_run:blocked]", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-af-exec-tool-"));
+	try {
+		const file = join(dir, "f.txt");
+		await writeFile(file, "ok\n");
+		const calls = [];
+
+		// Nonzero exit via isError: true (Pi 1.10.0 shape) -> [then_run:failed]
+		const failRes = await executeGuardedThenRun(
+			{ command: "exit 7", timeout: "10s" },
+			{
+				toolCallId: "et1",
+				cwd: dir,
+				targetPath: file,
+				expectedHash: undefined,
+				signal: undefined,
+				ctx: {
+					cwd: dir,
+					executeTool: async (name, args) => {
+						calls.push({ name, args });
+						return {
+							isError: true,
+							durationMs: 12,
+							result: { content: [{ type: "text", text: "Command exited with code 7" }], isError: true },
+						};
+					},
+				},
+			},
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].name, "bash");
+		assert.equal(failRes.status, "failed");
+		assert.match(failRes.text, /^\[then_run:failed\] \$ exit 7/);
+
+		// Rejected executeTool (e.g. bash excluded from allowed tools) -> [then_run:blocked]
+		const blockedRes = await executeGuardedThenRun(
+			{ command: "echo hi" },
+			{
+				toolCallId: "et2",
+				cwd: dir,
+				targetPath: file,
+				expectedHash: undefined,
+				signal: undefined,
+				ctx: {
+					cwd: dir,
+					executeTool: async () => {
+						throw new Error("Tool bash not found");
+					},
+				},
+			},
+		);
+		assert.equal(blockedRes.status, "blocked");
+		assert.match(blockedRes.text, /^\[then_run:blocked\]/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("#4 & #5: legacy edit argument normalization and PI_ACTION_FUSION=off skips registration", async () => {
+	// Top-level oldText/newText
+	const legacy = prepareEditArguments({ path: "a.ts", oldText: "a", newText: "b" });
+	assert.deepEqual(legacy.edits, [{ oldText: "a", newText: "b" }]);
+
+	// JSON-string edits array
+	const jsonStr = prepareEditArguments({ path: "a.ts", edits: JSON.stringify([{ oldText: "x", newText: "y" }]) });
+	assert.deepEqual(jsonStr.edits, [{ oldText: "x", newText: "y" }]);
+
+	// Mixed edits array + legacy oldText/newText preserves both
+	const mixed = prepareEditArguments({
+		path: "a.ts",
+		edits: [{ oldText: "a", newText: "b" }],
+		oldText: "c",
+		newText: "d",
+	});
+	assert.deepEqual(mixed.edits, [
+		{ oldText: "a", newText: "b" },
+		{ oldText: "c", newText: "d" },
+	]);
+
+	// PI_ACTION_FUSION=off skips registering overrides completely
+	const prev = process.env.PI_ACTION_FUSION;
+	process.env.PI_ACTION_FUSION = "off";
+	try {
+		const registered = [];
+		registerActionFusion({
+			registerTool(tool) {
+				registered.push(tool.name);
+			},
+		});
+		assert.deepEqual(registered, []);
+	} finally {
+		if (prev === undefined) delete process.env.PI_ACTION_FUSION;
+		else process.env.PI_ACTION_FUSION = prev;
 	}
 });

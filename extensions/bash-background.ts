@@ -613,6 +613,10 @@ export default function (pi: ExtensionAPI, options?: { promptGateMaxMs?: number 
 		compacting = false;
 		if (promptPending) promptPendingSince = Date.now();
 	});
+	pi.on("session_compact_failed", () => {
+		compacting = false;
+		if (promptPending) promptPendingSince = Date.now();
+	});
 
 	pi.on("agent_start", () => {
 		agentBusy = true;
