@@ -353,7 +353,7 @@ ln -s /path/to/pi-extensions/extensions/grep-r-guard.ts ~/.pi/agent/extensions/g
 Zero-schema-overhead spill-to-file guard for oversized tool results (`bash`, `bash_background`, `grep`, `fetch_content`, `get_search_content`). Registers no tools and adds no prompt tokens.
 
 - Below threshold (default `16 KB`; tune with `PI_OUTPUT_SPILL_BYTES` or disable with `PI_OUTPUT_SPILL=off`), returns immediately without allocating.
-- Above threshold, writes the full output to `/tmp/pi-output-spill/<id>.txt` (`0700` dir, `0600` file) and returns head (~2 KB) + tail (~2 KB) plus omitted/total byte & line counts and the exact path in one go so the agent can inspect with `rg` or `read({ path, offset, limit })`.
+- Above threshold, writes the full output to `/tmp/pi-output-spill/<id>.txt` (`0700` dir, `0600` file) and returns head (~2 KB) + tail (~2 KB) plus omitted/total byte & line counts and the exact path in one go so the agent can inspect with `rg` or `read({ path, offset, limit })`. When the omitted middle contains high-signal error/failure lines (e.g. stack traces, `AssertionError`, `FAILED`, `ERROR`, `error TS`, `panic:`, `exit code [1-9]`), also includes a bounded (~1.5 KB max, UTF-8 safe) block of line-numbered verbatim context excerpts right after the notice; clean logs omit the block completely.
 - Never spills `read` (so agents can inspect spilled files), preserves non-text blocks (images), appends a 1-line advisory hint on whole-file `read` results >20 KB without `offset`/`limit`, falls back to the original output if writing fails, and prunes spill files older than 24 h on `session_start`.
 
 #### Install

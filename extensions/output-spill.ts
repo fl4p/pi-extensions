@@ -5,8 +5,9 @@
  * On `tool_result` for `bash`, `bash_background`, `grep`, `fetch_content`, and `get_search_content`:
  *   - 98%+ of calls (below threshold, default 16 KB) return `undefined` immediately.
  *   - Above threshold, writes the full text to `/tmp/pi-output-spill/<id>.txt` (0700 dir, 0600 file)
- *     and returns head (~2 KB) + tail (~2 KB) + exact path so the agent can inspect with `rg` or
- *     `read({ path, offset, limit })` if it actually needs the middle.
+ *     and returns head (~2 KB) + tail (~2 KB) + exact path (plus bounded error excerpts from the
+ *     omitted middle when error/failure anchors are present) so the agent can inspect with `rg` or
+ *     `read({ path, offset, limit })` if it actually needs more of the middle.
  *   - Never spills `read` (the agent asked for that file, and must be able to read spilled files).
  *   - If writing the spill file fails, returns `undefined` (preserves original output; never loses data).
  *
@@ -21,6 +22,7 @@ export const DEFAULT_THRESHOLD_BYTES = 16 * 1024;
 export const DEFAULT_READ_WARN_BYTES = 20 * 1024;
 export const DEFAULT_HEAD_BYTES = 2 * 1024;
 export const DEFAULT_TAIL_BYTES = 2 * 1024;
+export const DEFAULT_MIDDLE_ERROR_BYTES = 1536;
 export const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const SPILL_DIR = join(tmpdir(), "pi-output-spill");
 
@@ -37,9 +39,30 @@ export interface SpillOptions {
 	readWarnBytes?: number;
 	headBytes?: number;
 	tailBytes?: number;
+	middleErrorBytes?: number;
 	spillDir?: string;
 	now?: () => number;
 }
+
+export interface MiddleErrorExtraction {
+	block: string;
+	totalMatches: number;
+	shownMatches: number;
+	shownLines: number;
+	keptBytes: number;
+}
+
+const MAX_EXCERPT_LINE_BYTES = 300;
+const CONTEXT_BEFORE = 1;
+const CONTEXT_AFTER = 2;
+
+const BENIGN_ERROR_PHRASE_RE =
+	/\b(?:0\s+(?:errors?|failed|failures?)|(?:errors?|failed|failures?|error_count|fail_count)\s*[:=]\s*0\b|(?:no|without)\s+errors?\b|--no-error[\w-]*)/gi;
+
+const ERROR_ANCHOR_CS_RE =
+	/Traceback \(most recent call last\):|\b(?:Assertion|Syntax|Type|Reference|Runtime|Value|Key|Import|ModuleNotFound)Error\b|\bFAILED\b|\bFAIL(?=\s|:)|\bPANIC\b|\bpanic:|\bFATAL\b|\bfatal:|\bERROR\b|\berror\[E\d+\]|\berror TS\d+|\bSegmentation fault\b|\bnpm ERR!|\bCaused by:|\bException:/;
+
+const ERROR_ANCHOR_CI_RE = /\bexit code [1-9]\d*\b/i;
 
 function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
@@ -72,6 +95,141 @@ function sliceUtf8Tail(text: string, maxBytes: number): string {
 	const raw = buf.subarray(start).toString("utf8");
 	const firstNl = raw.indexOf("\n");
 	return firstNl >= 0 && firstNl <= Math.floor(raw.length * 0.5) ? raw.slice(firstNl + 1) : raw;
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return text;
+	// Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+	let end = maxBytes;
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+	return buf.subarray(0, end).toString("utf8");
+}
+
+function truncateUtf8WithEllipsis(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	if (maxBytes <= 3) return truncateUtf8(text, maxBytes);
+	return `${truncateUtf8(text, maxBytes - 3)}...`;
+}
+
+function isErrorAnchorLine(line: string): boolean {
+	BENIGN_ERROR_PHRASE_RE.lastIndex = 0;
+	const candidate = BENIGN_ERROR_PHRASE_RE.test(line)
+		? line.replace(BENIGN_ERROR_PHRASE_RE, " ")
+		: line;
+	return ERROR_ANCHOR_CS_RE.test(candidate) || ERROR_ANCHOR_CI_RE.test(candidate);
+}
+
+/**
+ * Scan the strictly omitted middle of `text` (lines strictly after `head` and strictly before `tail`)
+ * for high-signal error/failure anchors and format bounded verbatim context windows with 1-based line numbers.
+ */
+export function extractMiddleErrorSnippets(
+	text: string,
+	head: string,
+	tail: string,
+	maxBytes: number = DEFAULT_MIDDLE_ERROR_BYTES,
+): MiddleErrorExtraction | undefined {
+	if (maxBytes <= 0 || text.length === 0) return undefined;
+
+	const lines = text.split("\n");
+	const middleStart = head.length === 0 ? 0 : countLines(head);
+	const middleEnd = tail.length === 0 ? lines.length : lines.length - countLines(tail);
+	if (middleStart >= middleEnd) return undefined;
+
+	// Upper bound on lines we could ever fit in maxBytes (each line needs at least "L1: \n" ~ 5 bytes).
+	const maxCandidateLines = Math.max(8, Math.ceil(maxBytes / 4));
+	const windows: Array<{ start: number; end: number }> = [];
+	const matchedIndices = new Set<number>();
+	let totalMatches = 0;
+	let budgetedLines = 0;
+
+	for (let i = middleStart; i < middleEnd; i++) {
+		const rawLine = lines[i];
+		const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (!isErrorAnchorLine(cleanLine)) continue;
+
+		totalMatches++;
+		if (budgetedLines >= maxCandidateLines) continue;
+
+		matchedIndices.add(i);
+		const winStart = Math.max(middleStart, i - CONTEXT_BEFORE);
+		const winEnd = Math.min(middleEnd - 1, i + CONTEXT_AFTER);
+		const prev = windows[windows.length - 1];
+		if (prev && winStart <= prev.end + 1) {
+			const added = Math.max(0, winEnd - prev.end);
+			prev.end = Math.max(prev.end, winEnd);
+			budgetedLines += added;
+		} else {
+			windows.push({ start: winStart, end: winEnd });
+			budgetedLines += winEnd - winStart + 1;
+		}
+	}
+
+	if (totalMatches === 0 || windows.length === 0) return undefined;
+
+	const maxHeader = `[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${totalMatches}):`;
+	const maxHeaderBytes = Buffer.byteLength(maxHeader, "utf8");
+	let remainingBytes = maxBytes - maxHeaderBytes;
+	if (remainingBytes <= 0) return undefined;
+
+	const outLines: string[] = [];
+	let shownMatches = 0;
+	let shownLines = 0;
+	let keptBytes = 0;
+
+	outer: for (let w = 0; w < windows.length; w++) {
+		const win = windows[w];
+		if (w > 0) {
+			// Emit "..." gap marker only if we still have room for the separator plus at least one line.
+			const sepCost = 4; // "\n..."
+			if (remainingBytes <= sepCost + 12) break;
+			outLines.push("...");
+			remainingBytes -= sepCost;
+		}
+
+		for (let i = win.start; i <= win.end; i++) {
+			const rawLine = lines[i];
+			const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+			const prefix = `L${i + 1}: `;
+			const prefixBytes = Buffer.byteLength(prefix, "utf8");
+			const newlineBytes = 1; // "\n" joining header/previous line to this line
+			const availForContent = remainingBytes - newlineBytes - prefixBytes;
+			if (availForContent < 0) break outer;
+			if (cleanLine.length > 0 && availForContent < 8) break outer;
+
+			const lineCap = Math.min(MAX_EXCERPT_LINE_BYTES, availForContent);
+			const content = truncateUtf8WithEllipsis(cleanLine, lineCap);
+			const formatted = `${prefix}${content}`;
+			const formattedBytes = Buffer.byteLength(formatted, "utf8");
+
+			outLines.push(formatted);
+			remainingBytes -= newlineBytes + formattedBytes;
+			shownLines++;
+			keptBytes += Buffer.byteLength(content, "utf8");
+			if (matchedIndices.has(i)) shownMatches++;
+		}
+	}
+
+	// Trim trailing gap separator if no line from the next window fit.
+	while (outLines.length > 0 && outLines[outLines.length - 1] === "...") {
+		outLines.pop();
+	}
+
+	if (outLines.length === 0 || shownMatches === 0) return undefined;
+
+	const header = `[output-spill] Error excerpts from omitted middle (${totalMatches} match(es), showing ${shownMatches}):`;
+	const block = `${header}\n${outLines.join("\n")}`;
+
+	return {
+		block,
+		totalMatches,
+		shownMatches,
+		shownLines,
+		keptBytes,
+	};
 }
 
 function countLines(text: string): number {
@@ -143,10 +301,18 @@ export function spillTextIfLarge(
 
 	const head = sliceUtf8Head(text, headBytes);
 	const tail = sliceUtf8Tail(text, tailBytes);
+	const middleErrorBytes = options.middleErrorBytes ?? DEFAULT_MIDDLE_ERROR_BYTES;
+	const middleErrors = extractMiddleErrorSnippets(text, head, tail, middleErrorBytes);
 	const totalLines = countLines(text);
-	const keptBytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
+	const keptBytes = Math.min(
+		totalBytes,
+		Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8") + (middleErrors?.keptBytes ?? 0),
+	);
 	const omittedBytes = Math.max(0, totalBytes - keptBytes);
-	const omittedLines = Math.max(0, totalLines - countLines(head) - countLines(tail));
+	const omittedLines = Math.max(
+		0,
+		totalLines - countLines(head) - countLines(tail) - (middleErrors?.shownLines ?? 0),
+	);
 
 	const notice =
 		`[output-spill] Omitted ~${formatBytes(omittedBytes)} (~${omittedLines} lines) of ` +
@@ -154,8 +320,12 @@ export function spillTextIfLarge(
 		`  ${spillPath}\n` +
 		`Inspect with \`rg\` or \`read({ path: "${spillPath}", offset, limit })\`.`;
 
+	const summary = middleErrors
+		? `${head}\n\n${notice}\n\n${middleErrors.block}\n\n${tail}`
+		: `${head}\n\n${notice}\n\n${tail}`;
+
 	return {
-		summary: `${head}\n\n${notice}\n\n${tail}`,
+		summary,
 		spillPath,
 		totalBytes,
 	};

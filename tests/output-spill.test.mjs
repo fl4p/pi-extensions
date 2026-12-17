@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
+	DEFAULT_MIDDLE_ERROR_BYTES,
 	cleanupExpiredSpills,
+	extractMiddleErrorSnippets,
 	registerOutputSpill,
 	resolveThresholdBytes,
 	spillTextIfLarge,
@@ -213,4 +215,166 @@ test("loads cleanly through an external symlink (pi install path)", async () => 
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("extracts buried middle error verbatim with accurate 1-based line numbers while preserving full spill and audit notice", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-middle-err-"));
+	try {
+		const lines = Array.from(
+			{ length: 560 },
+			(_, i) => `log-${String(i + 1).padStart(4, "0")}: ${"ok ".repeat(22)}`,
+		);
+		lines[278] = "running test_payment_settlement";
+		lines[279] = "AssertionError: expected balance 100 to equal 95 (tx=abc123)";
+		lines[280] = "  at settle (src/ledger.ts:42:11)";
+		lines[281] = "  at runSuite (src/runner.ts:88:5)";
+		const fullText = lines.join("\n");
+
+		const spilled = spillTextIfLarge(fullText, "middle-err-1", {
+			spillDir: dir,
+			thresholdBytes: 16 * 1024,
+		});
+		assert.ok(spilled);
+		assert.equal(await readFile(spilled.spillPath, "utf8"), fullText);
+
+		const { summary } = spilled;
+		// Compatible with harness-audit/collect.py notice parser
+		assert.match(
+			summary,
+			/\[output-spill\]\s+Omitted\s+~[0-9.]+\s*(?:B|KB|MB)\s+\(~?\d+\s+lines\)\s+of\s+([0-9.]+)\s*(B|KB|MB)/,
+		);
+		assert.match(
+			summary,
+			/\[output-spill\] Error excerpts from omitted middle \(1 match\(es\), showing 1\):/,
+		);
+		assert.ok(summary.includes("L279: running test_payment_settlement"));
+		assert.ok(summary.includes("L280: AssertionError: expected balance 100 to equal 95 (tx=abc123)"));
+		assert.ok(summary.includes("L281:   at settle (src/ledger.ts:42:11)"));
+		assert.ok(summary.includes("L282:   at runSuite (src/runner.ts:88:5)"));
+
+		// Placed right after [output-spill] notice and before tail
+		const noticeIdx = summary.indexOf("[output-spill] Omitted");
+		const excerptIdx = summary.indexOf("[output-spill] Error excerpts from omitted middle");
+		const tailIdx = summary.indexOf("log-0560:");
+		assert.ok(noticeIdx >= 0 && excerptIdx > noticeIdx && tailIdx > excerptIdx);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("omits error-excerpt block on clean logs, benign zero-error lines, or middleErrorBytes <= 0", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-clean-mid-"));
+	try {
+		const lines = Array.from(
+			{ length: 450 },
+			(_, i) => `step-${String(i + 1).padStart(4, "0")}: ${"a".repeat(60)}`,
+		);
+		lines[200] = "Summary: 0 errors, 0 failed, 128 passed";
+		lines[205] = "lint status: errors: 0, error_count=0, fail_count=0";
+		lines[210] = "tsc --no-error-truncation completed without error (exit code 0)";
+		lines[215] = "INFO: no errors detected in 42 modules";
+		const benignText = lines.join("\n");
+
+		const spilled = spillTextIfLarge(benignText, "clean-1", {
+			spillDir: dir,
+			thresholdBytes: 16 * 1024,
+		});
+		assert.ok(spilled);
+		assert.ok(!spilled.summary.includes("Error excerpts from omitted middle"));
+
+		// Disabled via middleErrorBytes: 0 even with a real error in the middle
+		lines[220] = "ERROR: real failure in middle";
+		const withErr = lines.join("\n");
+		const disabled = spillTextIfLarge(withErr, "disabled-1", {
+			spillDir: dir,
+			thresholdBytes: 16 * 1024,
+			middleErrorBytes: 0,
+		});
+		assert.ok(disabled);
+		assert.ok(!disabled.summary.includes("Error excerpts from omitted middle"));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("does not duplicate errors already visible in head or tail", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-no-dup-"));
+	try {
+		const lines = Array.from(
+			{ length: 450 },
+			(_, i) => `info-${String(i + 1).padStart(4, "0")}: ${"b".repeat(60)}`,
+		);
+		lines[2] = "ERROR: startup warning in head";
+		lines[447] = "FATAL: shutdown failure in tail";
+		const text = lines.join("\n");
+
+		const spilled = spillTextIfLarge(text, "nodup-1", {
+			spillDir: dir,
+			thresholdBytes: 16 * 1024,
+		});
+		assert.ok(spilled);
+		assert.ok(spilled.summary.includes("ERROR: startup warning in head"));
+		assert.ok(spilled.summary.includes("FATAL: shutdown failure in tail"));
+		assert.ok(!spilled.summary.includes("Error excerpts from omitted middle"));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("adversarial 5000-line all-error UTF-8 log and super-long error line stay strictly bounded and valid UTF-8", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-spill-adv-"));
+	try {
+		const lines = Array.from(
+			{ length: 5000 },
+			(_, i) => `ERROR 日本語🚀-${String(i + 1).padStart(4, "0")}: ${"λ界🔥".repeat(12)}`,
+		);
+		// Include a super-long multi-byte error line inside the omitted middle
+		lines[2500] = `FATAL: ${"日本語🚀".repeat(500)}`;
+		const big = lines.join("\n");
+
+		const spilled = spillTextIfLarge(big, "adv-1", {
+			spillDir: dir,
+			thresholdBytes: 16 * 1024,
+		});
+		assert.ok(spilled);
+		assert.ok(
+			Buffer.byteLength(spilled.summary, "utf8") < 8 * 1024,
+			`summary too large: ${Buffer.byteLength(spilled.summary, "utf8")} bytes`,
+		);
+		assert.ok(!spilled.summary.includes("\uFFFD"), "must not split UTF-8 codepoints");
+		assert.match(spilled.summary, /\[output-spill\] Error excerpts from omitted middle \(\d+ match\(es\), showing \d+\):/);
+		assert.equal(await readFile(spilled.spillPath, "utf8"), big);
+
+		// Direct unit check on extractMiddleErrorSnippets budget enforcement
+		const head = lines.slice(0, 10).join("\n");
+		const tail = lines.slice(-10).join("\n");
+		const extracted = extractMiddleErrorSnippets(big, head, tail, DEFAULT_MIDDLE_ERROR_BYTES);
+		assert.ok(extracted);
+		assert.ok(
+			Buffer.byteLength(extracted.block, "utf8") <= DEFAULT_MIDDLE_ERROR_BYTES,
+			`middle block exceeded cap: ${Buffer.byteLength(extracted.block, "utf8")} > ${DEFAULT_MIDDLE_ERROR_BYTES}`,
+		);
+		assert.ok(!extracted.block.includes("\uFFFD"), "middle block must be valid UTF-8");
+		assert.equal(extracted.totalMatches, 4980);
+		assert.ok(extracted.shownMatches > 0 && extracted.shownMatches < extracted.totalMatches);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("extracts multiple non-overlapping error anchors with gap marker", () => {
+	const lines = Array.from({ length: 100 }, (_, i) => `line-${i + 1}: normal output`);
+	lines[29] = "src/app.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.";
+	lines[69] = "Command failed with exit code 1";
+	const text = lines.join("\n");
+	const head = lines.slice(0, 10).join("\n");
+	const tail = lines.slice(-10).join("\n");
+
+	const extracted = extractMiddleErrorSnippets(text, head, tail);
+	assert.ok(extracted);
+	assert.equal(extracted.totalMatches, 2);
+	assert.equal(extracted.shownMatches, 2);
+	assert.ok(extracted.block.includes("L30: src/app.ts(10,5): error TS2322:"));
+	assert.ok(extracted.block.includes("\n...\n"));
+	assert.ok(extracted.block.includes("L70: Command failed with exit code 1"));
 });
