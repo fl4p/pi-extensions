@@ -312,20 +312,54 @@ export function spillTextIfLarge(
 	};
 }
 
+// Keep large, unqualified GB10 DeepSeek reads navigable without copying source to disk.
+// Byte budgets are heuristics. Explicit ranges always use Pi's native limits.
+function readPreview(path: string, text: string, details: unknown) {
+	if (process.env.PI_READ_PREVIEW === "off" || /(?:^|\/)(?:AGENTS|SKILL|CLAUDE|GEMINI|SYSTEM|APPEND_SYSTEM)\.md$/i.test(path)) return;
+	if (Buffer.byteLength(text) <= 24 * 1024 || text.includes("\0")) return;
+	const truncation = (details as { truncation?: { truncated: boolean; content: string } } | undefined)?.truncation;
+	const source = truncation?.truncated ? truncation.content : text;
+	if (!source || !text.startsWith(source)) return;
+	const lines = source.split("\n");
+	let end = 0;
+	let bytes = 0;
+	for (const line of lines) {
+		bytes += Buffer.byteLength(line) + 1;
+		if (bytes > 10 * 1024) break;
+		end++;
+	}
+	if (!end || end === lines.length) return;
+
+	const outline: string[] = [];
+	for (let i = end; i < lines.length && outline.length < 8; i++) {
+		const match = lines[i].match(/^\s*(?:#{1,4}\s+(.{1,60})|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|def|fn|func|interface|struct)\s+([\w$]{1,60}))/);
+		if (match) outline.push(`${i + 1} ${match[1] ?? match[2]}`);
+	}
+	const index = outline.length ? `\nSelected headings and symbols by line: ${outline.join(" · ")}` : "";
+	const note = `[Preview: lines 1-${end} only. Use offset=${end + 1} to continue, or rg and read with offset and limit.]`;
+	return { content: [{ type: "text" as const, text: lines.slice(0, end).join("\n") + "\n\n" + note + index }], details: {} };
+}
+
 export function registerOutputSpill(pi: ExtensionAPI, options: SpillOptions = {}) {
 	pi.on("session_start", () => {
 		cleanupExpiredSpills(options.spillDir ?? SPILL_DIR, DEFAULT_MAX_AGE_MS, options.now);
 	});
 
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
 		try {
 			const thresholdBytes = options.thresholdBytes ?? resolveThresholdBytes();
 			if (thresholdBytes === undefined) return undefined;
 
-			// Advisory-only warning for whole-file `read` > 20 KB (never truncates/spills `read`).
+			// Preview GB10 DeepSeek whole-file reads, otherwise retain the advisory.
 			if (event.toolName === "read") {
 				const inp = event.input as Record<string, unknown> | undefined;
 				if (inp && (inp.offset !== undefined || inp.limit !== undefined)) return undefined;
+				if (ctx?.model?.provider === "gb10-deepseek") {
+					if (event.isError || typeof inp?.path !== "string" || event.content.length !== 1
+						|| event.content[0].type !== "text") return undefined;
+					const preview = readPreview(inp.path, event.content[0].text, event.details);
+					if (preview) return preview;
+				}
 				const readWarnBytes = options.readWarnBytes ?? DEFAULT_READ_WARN_BYTES;
 				let totalChars = 0;
 				const textBlocks: string[] = [];
